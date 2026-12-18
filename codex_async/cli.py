@@ -1,0 +1,805 @@
+"""Command-line interface for codex-async."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from . import __version__
+from .paths import (
+    format_duration,
+    get_codex_home,
+    get_db_path,
+    get_state_dir,
+    is_windows,
+    is_wsl,
+    read_bounded_log,
+    resolve_codex_bin,
+)
+from .proc import (
+    CREATE_NO_WINDOW,
+    encode_input_bytes,
+    is_pid_alive,
+    send_control_request,
+    terminate_process_tree,
+)
+from .store import TERMINAL_TASK_STATUSES, TaskStore
+from .subagent import (
+    create_and_launch_cmd_task,
+    launch_batch,
+    launch_supervisor_for_task,
+    prepare_subagent_task,
+)
+from .wakeup import probe_daemon_status
+
+
+def _reconcile_task(store: TaskStore, task: dict[str, Any]) -> dict[str, Any]:
+    """Detect crashed/orphaned supervisors so `list` and `status` never report dead tasks as running."""
+    if task["status"] not in ("starting", "running"):
+        return task
+    age = time.time() - float(task["created_at"])
+    sup_pid = task.get("supervisor_pid")
+    child_pid = task.get("child_pid")
+    if sup_pid and age > 1.0 and not is_pid_alive(sup_pid):
+        if not child_pid or not is_pid_alive(child_pid):
+            store.mark_orphaned(task["task_id"])
+            return store.get_task(task["task_id"]) or task
+    return task
+
+
+def _resolve_thread_id(explicit: Optional[str]) -> Optional[str]:
+    val = explicit if explicit is not None else os.environ.get("CODEX_THREAD_ID")
+    if val is None:
+        return None
+    val = val.strip()
+    return val or None
+
+
+def _emit(data: Any, as_json: bool, human_text: str) -> None:
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(human_text)
+
+
+def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    if args.shell and args.command:
+        print("Error: specify either --shell or positional command arguments, not both.", file=sys.stderr)
+        return 2
+    if args.shell:
+        command: Any = args.shell
+        shell_mode = True
+        default_name = args.shell.strip().split()[0] if args.shell.strip() else "shell"
+    elif args.command:
+        cmd_list = list(args.command)
+        if cmd_list and cmd_list[0] == "--":
+            cmd_list = cmd_list[1:]
+        if not cmd_list:
+            print("Error: empty command.", file=sys.stderr)
+            return 2
+        command = cmd_list
+        shell_mode = False
+        default_name = " ".join(cmd_list[:2])
+    else:
+        print("Error: provide a command after `--` or via `--shell`.", file=sys.stderr)
+        return 2
+
+    is_daemon = bool(args.daemon)
+    wait_ms = 0 if is_daemon else max(0, int(args.wait_ms))
+    thread_id = _resolve_thread_id(args.thread)
+    wakeup_enabled = (not args.no_wake) and (not is_daemon) and bool(thread_id)
+    cwd = args.cwd or os.getcwd()
+
+    task = create_and_launch_cmd_task(
+        store,
+        state_dir,
+        command=command,
+        shell_mode=shell_mode,
+        cwd=cwd,
+        name=args.name or default_name[:60],
+        thread_id=thread_id,
+        codex_home=args.codex_home,
+        codex_bin=args.codex_bin,
+        is_daemon=is_daemon,
+        sync_active=(wait_ms > 0),
+        wakeup_enabled=wakeup_enabled,
+        notify_timeout_sec=args.notify_timeout,
+        batch_id=args.batch,
+        start_now=True,
+    )
+    task_id = task["task_id"]
+
+    # Sync waiting window (like Antigravity WaitMsBeforeAsync)
+    if wait_ms > 0:
+        deadline = time.monotonic() + (wait_ms / 1000.0)
+        while time.monotonic() < deadline:
+            cur = store.get_task(task_id)
+            if cur and cur["status"] in TERMINAL_TASK_STATUSES:
+                claimed = store.claim_sync_completion(task_id) or cur
+                return _print_sync_result(claimed, args.json, args.max_chars)
+            time.sleep(0.05)
+
+        # Atomically hand off to async reactive wakeup; if it finished right at the boundary, claim sync!
+        released = store.release_to_async(task_id)
+        if not released:
+            claimed = store.claim_sync_completion(task_id)
+            if claimed:
+                return _print_sync_result(claimed, args.json, args.max_chars)
+
+    # Wait briefly (up to 0.5s) for child_pid to appear for clean reporting
+    t_wait = time.monotonic() + 0.5
+    cur = store.get_task(task_id) or task
+    while cur["child_pid"] is None and cur["status"] == "starting" and time.monotonic() < t_wait:
+        time.sleep(0.03)
+        cur = store.get_task(task_id) or cur
+
+    mode_desc = (
+        "daemon (no completion wakeup)"
+        if is_daemon
+        else (
+            f"background (reactive wakeup armed for thread {thread_id})"
+            if wakeup_enabled
+            else "background (wakeup disabled; no CODEX_THREAD_ID or --no-wake)"
+        )
+    )
+    payload = {
+        "mode": "daemon" if is_daemon else "async",
+        "task_id": cur["task_id"],
+        "name": cur["name"],
+        "status": cur["status"],
+        "pid": cur["child_pid"],
+        "supervisor_pid": cur["supervisor_pid"],
+        "cwd": cur["cwd"],
+        "log_path": cur["log_path"],
+        "thread_id": cur["thread_id"],
+        "wakeup_armed": wakeup_enabled,
+        "notify_timeout_sec": cur["notify_timeout_sec"],
+    }
+    lines = [
+        "[ASYNC_DAEMON_STARTED]" if is_daemon else "[ASYNC_TASK_STARTED]",
+        f"task_id: {cur['task_id']}",
+        f"name: {cur['name']}",
+        f"status: {cur['status']} (pid={cur['child_pid']})",
+        f"mode: {mode_desc}",
+        f"cwd: {cur['cwd']}",
+        f"log_path: {cur['log_path']}",
+    ]
+    if cur["notify_timeout_sec"]:
+        lines.append(f"notify_timeout_sec: {cur['notify_timeout_sec']}")
+    if is_daemon:
+        lines.append(
+            f"note: daemon running independently. Use `codex-async logs {cur['task_id']}` to inspect or `codex-async kill {cur['task_id']}` to stop."
+        )
+    elif wakeup_enabled:
+        lines.append(
+            "action_required: END YOUR TURN NOW and wait passively. Do NOT sleep or poll. You will be automatically woken when this task finishes."
+        )
+    _emit(payload, args.json, "\n".join(lines))
+    return 0
+
+
+def _print_sync_result(task: dict[str, Any], as_json: bool, max_chars: int) -> int:
+    log_info = read_bounded_log(Path(task["log_path"]), tail_lines=120, max_chars=max_chars)
+    dur = None
+    if task.get("finished_at") and (task.get("started_at") or task.get("created_at")):
+        dur = float(task["finished_at"]) - float(task.get("started_at") or task["created_at"])
+    payload = {
+        "mode": "sync",
+        "task_id": task["task_id"],
+        "name": task["name"],
+        "status": task["status"],
+        "exit_code": task["exit_code"],
+        "duration_sec": round(dur, 3) if dur is not None else None,
+        "log_path": task["log_path"],
+        "truncated": log_info["truncated"],
+        "output": log_info["text"],
+    }
+    lines = [
+        f"[SYNC_TASK_FINISHED] task_id={task['task_id']} status={task['status']} exit_code={task['exit_code']} duration={format_duration(dur)}",
+        f"log_path: {task['log_path']}",
+    ]
+    if log_info["text"].strip():
+        lines.append("--- output ---")
+        lines.append(log_info["text"])
+    if log_info["truncated"]:
+        lines.append(f"(output truncated; inspect full file at {task['log_path']})")
+    _emit(payload, as_json, "\n".join(lines))
+    rc = task.get("exit_code")
+    return int(rc) if isinstance(rc, int) else 0
+
+
+def _cmd_agent(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    if args.prompt_file:
+        prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+    elif args.prompt == "-":
+        prompt = sys.stdin.read()
+    elif args.prompt:
+        prompt = args.prompt
+    else:
+        print("Error: provide `--prompt <text>` or `--prompt-file <path>`.", file=sys.stderr)
+        return 2
+
+    prompt = prompt.strip()
+    if not prompt:
+        print("Error: subagent prompt cannot be empty.", file=sys.stderr)
+        return 2
+
+    thread_id = _resolve_thread_id(args.thread)
+    wakeup_enabled = (not args.no_wake) and bool(thread_id)
+    cwd = args.cwd or os.getcwd()
+
+    task, pfile = prepare_subagent_task(
+        store,
+        state_dir,
+        role=args.role,
+        prompt=prompt,
+        cwd=cwd,
+        sandbox=args.sandbox,
+        model=args.model,
+        worktree=bool(args.worktree),
+        ephemeral=not bool(args.persist_session),
+        thread_id=thread_id,
+        codex_home=args.codex_home,
+        codex_bin=args.codex_bin,
+        wakeup_enabled=wakeup_enabled,
+        notify_timeout_sec=args.notify_timeout,
+        batch_id=args.batch,
+    )
+    launch_supervisor_for_task(store, state_dir, task, prompt_file=pfile)
+    cur = store.get_task(task["task_id"]) or task
+
+    payload = {
+        "mode": "async_subagent",
+        "task_id": cur["task_id"],
+        "role": cur["role"],
+        "status": cur["status"],
+        "cwd": cur["cwd"],
+        "last_message_path": cur["last_message_path"],
+        "log_path": cur["log_path"],
+        "thread_id": cur["thread_id"],
+        "wakeup_armed": wakeup_enabled,
+        "notify_timeout_sec": cur["notify_timeout_sec"],
+    }
+    lines = [
+        "[ASYNC_SUBAGENT_STARTED]",
+        f"task_id: {cur['task_id']}",
+        f"role: {cur['role']}",
+        f"cwd: {cur['cwd']}",
+        f"last_message_path: {cur['last_message_path']}",
+        f"log_path: {cur['log_path']}",
+        f"wakeup_armed: {wakeup_enabled} (thread={thread_id or '-'})",
+    ]
+    if wakeup_enabled:
+        lines.append(
+            "action_required: END YOUR TURN NOW (or dispatch remaining parallel work first, then end your turn). Do NOT poll. You will be woken automatically with the subagent's summary."
+        )
+    _emit(payload, args.json, "\n".join(lines))
+    return 0
+
+
+def _cmd_batch(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    specs: list[dict[str, Any]] = []
+    if args.spec:
+        raw = sys.stdin.read() if args.spec == "-" else Path(args.spec).read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and "tasks" in parsed:
+            specs.extend(parsed["tasks"])
+        elif isinstance(parsed, list):
+            specs.extend(parsed)
+        else:
+            print("Error: batch spec JSON must be a list or {\"tasks\": [...]}", file=sys.stderr)
+            return 2
+
+    if args.cmd:
+        for idx, c in enumerate(args.cmd, 1):
+            specs.append({"type": "cmd", "name": f"cmd-{idx}", "shell": c})
+
+    if not specs:
+        print("Error: pass `--spec <json|->` or repeatable `--cmd \"...\"`.", file=sys.stderr)
+        return 2
+
+    thread_id = _resolve_thread_id(args.thread)
+    wakeup_enabled = (not args.no_wake) and bool(thread_id)
+    batch, tasks = launch_batch(
+        store,
+        state_dir,
+        name=args.name or "batch",
+        specs=specs,
+        default_cwd=args.cwd or os.getcwd(),
+        default_sandbox=args.sandbox,
+        default_model=args.model,
+        wake_mode=args.wake_mode,
+        notify_timeout_sec=args.notify_timeout,
+        thread_id=thread_id,
+        codex_home=args.codex_home,
+        codex_bin=args.codex_bin,
+        wakeup_enabled=wakeup_enabled,
+    )
+
+    payload = {
+        "mode": "async_batch",
+        "batch_id": batch["batch_id"],
+        "name": batch["name"],
+        "wake_mode": batch["wake_mode"],
+        "total_count": batch["total_count"],
+        "thread_id": batch["thread_id"],
+        "tasks": [
+            {
+                "task_id": t["task_id"],
+                "kind": t["kind"],
+                "name": t["role"] or t["name"],
+                "log_path": t["log_path"],
+                "last_message_path": t["last_message_path"],
+            }
+            for t in tasks
+        ],
+    }
+    lines = [
+        "[ASYNC_BATCH_STARTED]",
+        f"batch_id: {batch['batch_id']} ({batch['name']})",
+        f"count: {batch['total_count']} | wake_mode: {batch['wake_mode']} | thread: {batch['thread_id'] or '-'}",
+    ]
+    for t in tasks:
+        label = t["role"] or t["name"]
+        extra = f" report={t['last_message_path']}" if t["last_message_path"] else ""
+        lines.append(f"  - {t['task_id']} [{t['kind']}:{label}] log={t['log_path']}{extra}")
+    if batch["wake_mode"] != "none":
+        lines.append(
+            "action_required: END YOUR TURN NOW and wait passively. Do NOT poll. You will receive ONE aggregated wakeup when the batch completes."
+        )
+    _emit(payload, args.json, "\n".join(lines))
+    return 0
+
+
+def _cmd_list(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    if args.batches:
+        batches = store.list_batches(limit=args.limit)
+        if args.json:
+            print(json.dumps(batches, ensure_ascii=False, indent=2))
+            return 0
+        if not batches:
+            print("No batches recorded.")
+            return 0
+        for b in batches:
+            dur = format_duration((b["finished_at"] or time.time()) - float(b["created_at"]))
+            print(
+                f"{b['batch_id']} | {b['status']:<14} | n={b['total_count']} | wake={b['wake_mode']}/{b['wakeup_status']} | {dur:<8} | {b['name']}"
+            )
+        return 0
+
+    tasks = store.list_tasks(
+        status=args.status,
+        thread_id=args.thread,
+        batch_id=args.batch,
+        limit=args.limit,
+        include_finished=not args.running,
+    )
+    tasks = [_reconcile_task(store, t) for t in tasks]
+    if args.json:
+        print(json.dumps(tasks, ensure_ascii=False, indent=2))
+        return 0
+    if not tasks:
+        print("No matching tasks.")
+        return 0
+    for t in tasks:
+        dur = format_duration(
+            (t["finished_at"] or time.time()) - float(t["started_at"] or t["created_at"])
+        )
+        label = t["role"] or t["name"] or "-"
+        daemon_tag = " [daemon]" if t["is_daemon"] else ""
+        batch_tag = f" [batch:{t['batch_id']}]" if t["batch_id"] else ""
+        print(
+            f"{t['task_id']} | {t['kind']:<5} | {t['status']:<9} | rc={str(t['exit_code']):<4} | wake={t['wakeup_status']:<17} | {dur:<8} | {label}{daemon_tag}{batch_tag}"
+        )
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    task = store.get_task(args.task_id)
+    if not task:
+        print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
+        return 1
+    task = _reconcile_task(store, task)
+    if not args.no_consume:
+        task = store.mark_manual_consumed(args.task_id) or task
+
+    dur = (task["finished_at"] or time.time()) - float(task["started_at"] or task["created_at"])
+    log_info = read_bounded_log(
+        Path(task["log_path"]), tail_lines=args.tail, max_chars=args.max_chars
+    )
+    payload = dict(task)
+    payload["duration_sec"] = round(max(0.0, dur), 3)
+    payload["log_size_bytes"] = log_info["size_bytes"]
+    payload["log_truncated"] = log_info["truncated"]
+    payload["log_tail"] = log_info["text"]
+
+    lines = [
+        f"task_id: {task['task_id']} ({task['role'] or task['name']})",
+        f"kind: {task['kind']} | status: {task['status']} | exit_code: {task['exit_code']} | duration: {format_duration(dur)}",
+        f"pid: {task['child_pid']} | supervisor_pid: {task['supervisor_pid']} | is_daemon: {bool(task['is_daemon'])}",
+        f"wakeup_status: {task['wakeup_status']} | consumed_by: {task['consumed_by']} | thread: {task['thread_id'] or '-'}",
+        f"cwd: {task['cwd']}",
+        f"log_path: {task['log_path']} ({log_info['size_bytes']} bytes)",
+    ]
+    if task.get("last_message_path"):
+        lines.append(f"last_message_path: {task['last_message_path']}")
+    if task.get("error_message"):
+        lines.append(f"error: {task['error_message']}")
+    if log_info["text"].strip():
+        lines.append("--- recent log tail ---")
+        lines.append(log_info["text"])
+    _emit(payload, args.json, "\n".join(lines))
+    return 0
+
+
+def _cmd_logs(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    task = store.get_task(args.task_id)
+    if not task:
+        print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
+        return 1
+    task = _reconcile_task(store, task)
+    if not args.no_consume:
+        store.mark_manual_consumed(args.task_id)
+
+    log_info = read_bounded_log(
+        Path(task["log_path"]),
+        tail_lines=0 if args.head > 0 else args.tail,
+        head_lines=args.head,
+        max_chars=args.max_chars,
+        byte_offset=args.offset,
+    )
+    payload = {
+        "task_id": task["task_id"],
+        "status": task["status"],
+        "log_path": task["log_path"],
+        **log_info,
+    }
+    header = f"[logs] task_id={task['task_id']} status={task['status']} size={log_info['size_bytes']}B truncated={log_info['truncated']}"
+    _emit(payload, args.json, header + "\n" + log_info["text"])
+    return 0
+
+
+def _cmd_send_input(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    task = store.get_task(args.task_id)
+    if not task:
+        print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
+        return 1
+    task = _reconcile_task(store, task)
+    if task["status"] not in ("starting", "running"):
+        print(f"Error: task `{args.task_id}` is not running (status={task['status']}).", file=sys.stderr)
+        return 1
+    if not task.get("control_path"):
+        print("Error: task control channel not ready yet.", file=sys.stderr)
+        return 1
+
+    if args.eof and args.text is None and not args.stdin:
+        resp = send_control_request(Path(task["control_path"]), {"action": "eof"})
+    else:
+        if args.stdin:
+            raw = sys.stdin.buffer.read()
+        elif args.text is not None:
+            txt = args.text
+            if args.newline and not txt.endswith("\n"):
+                txt += "\n"
+            raw = txt.encode("utf-8")
+        else:
+            print("Error: provide `--text`, `--stdin`, or `--eof`.", file=sys.stderr)
+            return 2
+        resp = send_control_request(
+            Path(task["control_path"]),
+            {
+                "action": "send_input",
+                "data_b64": encode_input_bytes(raw),
+                "eof": bool(args.eof),
+                "secret": bool(args.secret),
+            },
+        )
+
+    _emit(resp, args.json, f"send-input -> {resp}")
+    return 0 if resp.get("ok") else 1
+
+
+def _kill_one_task(store: TaskStore, task_id: str, *, grace_sec: float, force: bool) -> dict[str, Any]:
+    # Step 1: Atomically mark cancel_requested BEFORE sending any OS signal (anti-ghost wakeup!)
+    task = store.request_cancel(task_id)
+    if not task:
+        return {"task_id": task_id, "ok": False, "error": "not found"}
+
+    # Step 2: Ask supervisor cleanly via control channel if responsive
+    if task.get("control_path") and Path(task["control_path"]).exists():
+        send_control_request(
+            Path(task["control_path"]),
+            {"action": "terminate", "grace_sec": grace_sec, "force": force},
+            timeout=max(3.0, grace_sec + 2.0),
+        )
+
+    # Step 3: Directly ensure child process tree is dead even if supervisor was wedged
+    if task.get("child_pid") and is_pid_alive(task["child_pid"]):
+        terminate_process_tree(
+            task["child_pid"],
+            pgid=task.get("child_pgid"),
+            grace_sec=grace_sec,
+            force=force,
+        )
+
+    # Wait briefly for supervisor to finalize `killed` status cleanly
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        cur = store.get_task(task_id)
+        if cur and cur["status"] in TERMINAL_TASK_STATUSES:
+            return {"task_id": task_id, "ok": True, "status": cur["status"], "wakeup_status": cur["wakeup_status"]}
+        time.sleep(0.05)
+
+    store.mark_killed_final(task_id)
+    cur = store.get_task(task_id) or task
+    return {"task_id": task_id, "ok": True, "status": cur["status"], "wakeup_status": cur["wakeup_status"]}
+
+
+def _cmd_kill(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    res = _kill_one_task(store, args.task_id, grace_sec=args.grace_sec, force=args.force)
+    _emit(
+        res,
+        args.json,
+        f"[KILLED] task_id={res['task_id']} status={res.get('status')} wakeup={res.get('wakeup_status')} (ghost wakeup suppressed)",
+    )
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_kill_batch(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    tasks = store.request_cancel_batch(args.batch_id)
+    if not tasks:
+        print(f"Error: unknown or empty batch_id `{args.batch_id}`", file=sys.stderr)
+        return 1
+    results = [
+        _kill_one_task(store, t["task_id"], grace_sec=args.grace_sec, force=args.force)
+        for t in tasks
+    ]
+    payload = {"batch_id": args.batch_id, "killed": results}
+    lines = [f"[BATCH_KILLED] batch_id={args.batch_id} ({len(results)} tasks cancelled, wakeup suppressed)"]
+    for r in results:
+        lines.append(f"  - {r['task_id']}: status={r.get('status')} wakeup={r.get('wakeup_status')}")
+    _emit(payload, args.json, "\n".join(lines))
+    return 0
+
+
+def _cmd_install_skill(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    codex_home = get_codex_home(args.codex_home)
+    src = Path(__file__).resolve().parent / "skill_template" / "SKILL.md"
+    if not src.is_file():
+        print(f"Error: bundled SKILL.md not found at {src}", file=sys.stderr)
+        return 1
+    dst_dir = codex_home / "skills" / "codex-async"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / "SKILL.md"
+    shutil.copy2(src, dst)
+    payload = {"ok": True, "installed_to": str(dst)}
+    _emit(payload, args.json, f"Installed Codex skill to: {dst}")
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    codex_home = get_codex_home(args.codex_home)
+    daemon = probe_daemon_status(codex_bin=args.codex_bin, codex_home=str(codex_home))
+    codex_version = None
+    if daemon["codex_bin"]:
+        try:
+            kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "timeout": 8,
+            }
+            if is_windows():
+                kwargs["creationflags"] = CREATE_NO_WINDOW
+            res = subprocess.run([daemon["codex_bin"], "--version"], **kwargs)
+            codex_version = (res.stdout or res.stderr or "").strip()
+        except Exception as exc:
+            codex_version = f"error: {exc}"
+
+    skill_path = codex_home / "skills" / "codex-async" / "SKILL.md"
+    recent_wakeups = store.recent_wakeup_events(limit=5)
+    info = {
+        "version": __version__,
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "is_windows": is_windows(),
+        "is_wsl": is_wsl(),
+        "codex_home": str(codex_home),
+        "state_dir": str(state_dir),
+        "codex_bin": daemon["codex_bin"],
+        "codex_version": codex_version,
+        "codex_thread_id_env": os.environ.get("CODEX_THREAD_ID") or None,
+        "daemon_running": daemon["daemon_running"],
+        "daemon_socket": daemon["socket_path"],
+        "daemon_details": daemon["details"],
+        "daemon_error": daemon["error"],
+        "skill_installed": skill_path.is_file(),
+        "skill_path": str(skill_path),
+        "cli_on_path": shutil.which("codex-async"),
+        "recent_wakeups": recent_wakeups,
+    }
+    lines = [
+        f"codex-async {__version__} doctor",
+        f"- platform:        {info['platform']} (wsl={info['is_wsl']})",
+        f"- python:          {info['python']} ({sys.executable})",
+        f"- codex_home:      {info['codex_home']}",
+        f"- state_dir:       {info['state_dir']}",
+        f"- codex_bin:       {info['codex_bin'] or 'NOT FOUND'}",
+        f"- codex_version:   {info['codex_version'] or '-'}",
+        f"- daemon_running:  {info['daemon_running']} (socket={info['daemon_socket']})",
+    ]
+    if daemon["error"] and not daemon["daemon_running"]:
+        lines.append(
+            f"  hint: local `codex app-server daemon` is not reachable ({daemon['error']}). "
+            "If using Codex CLI, run `codex app-server daemon start` for `--resume` wakeups; "
+            "if using Codex Desktop, ensure the session is open on this host."
+        )
+    lines.extend(
+        [
+            f"- CODEX_THREAD_ID: {info['codex_thread_id_env'] or '(unset outside a Codex turn)'}",
+            f"- skill_installed: {info['skill_installed']} ({info['skill_path']})",
+            f"- cli_on_path:     {info['cli_on_path'] or 'NOT ON PATH'}",
+            f"- recent_wakeups:  {len(recent_wakeups)}",
+        ]
+    )
+    _emit(info, args.json, "\n".join(lines))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="codex-async",
+        description="Antigravity-style async task/subagent supervisor & reactive wakeup CLI for OpenAI Codex.",
+    )
+    p.add_argument("--version", action="version", version=f"codex-async {__version__}")
+    p.add_argument("--state-dir", default=None, help="Override state directory (default: $CODEX_HOME/codex-async)")
+    p.add_argument("--codex-home", default=None, help="Override CODEX_HOME")
+    p.add_argument("--codex-bin", default=None, help="Override codex CLI binary path")
+
+    sub = p.add_subparsers(dest="subcommand", required=True)
+
+    # run
+    pr = sub.add_parser("run", help="Run a command with sync-to-async window and reactive wakeup")
+    pr.add_argument("--wait-ms", type=int, default=3000, help="Sync wait window in ms before backgrounding (default: 3000; 0=immediate async)")
+    pr.add_argument("--notify-timeout", type=int, default=None, help="Send a still-running reminder wakeup after N seconds")
+    pr.add_argument("--daemon", action="store_true", help="Long-running daemon mode (dev server/watcher): background immediately, suppress completion wakeup")
+    pr.add_argument("--name", default="", help="Human-readable task label")
+    pr.add_argument("--cwd", default=None, help="Working directory (default: current directory)")
+    pr.add_argument("--shell", default=None, help="Execute command via shell string (supports pipes, &&, env vars)")
+    pr.add_argument("--thread", default=None, help="Target Codex thread ID (default: $CODEX_THREAD_ID)")
+    pr.add_argument("--batch", default=None, help="Optional batch ID")
+    pr.add_argument("--no-wake", action="store_true", help="Disable completion wakeup")
+    pr.add_argument("--max-chars", type=int, default=4000, help="Max output chars for sync return")
+    pr.add_argument("--json", action="store_true", help="JSON output")
+    pr.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with `--`)")
+
+    # agent
+    pa = sub.add_parser("agent", help="Dispatch a background `codex exec` subagent with reactive wakeup")
+    pa.add_argument("--role", required=True, help="Short role label (e.g. 'Code Reviewer')")
+    pa.add_argument("--prompt", default=None, help="Task prompt text (or `-` to read from stdin)")
+    pa.add_argument("--prompt-file", default=None, help="Path to a file containing the prompt")
+    pa.add_argument("--cwd", default=None, help="Working directory")
+    pa.add_argument("--sandbox", default="workspace-write", choices=["read-only", "workspace-write", "danger-full-access"])
+    pa.add_argument("--model", default=None, help="Optional model override")
+    pa.add_argument("--worktree", action="store_true", help="Run subagent in an isolated managed Git worktree")
+    pa.add_argument("--persist-session", action="store_true", help="Persist subagent rollout instead of --ephemeral")
+    pa.add_argument("--notify-timeout", type=int, default=None, help="Still-running reminder after N seconds")
+    pa.add_argument("--thread", default=None, help="Parent thread ID (default: $CODEX_THREAD_ID)")
+    pa.add_argument("--batch", default=None, help="Optional batch ID")
+    pa.add_argument("--no-wake", action="store_true", help="Disable wakeup")
+    pa.add_argument("--json", action="store_true", help="JSON output")
+
+    # batch
+    pb = sub.add_parser("batch", help="Fan out multiple parallel tasks/subagents with ONE aggregated wakeup")
+    pb.add_argument("--name", default="batch", help="Batch name")
+    pb.add_argument("--spec", default=None, help="JSON spec file (or `-` for stdin)")
+    pb.add_argument("--cmd", action="append", default=None, help="Repeatable shell command item")
+    pb.add_argument("--wake-mode", default="all", choices=["all", "each", "none"], help="Wake once when all finish (`all`, default), per task (`each`), or never (`none`)")
+    pb.add_argument("--notify-timeout", type=int, default=None, help="Batch progress reminder after N seconds")
+    pb.add_argument("--cwd", default=None, help="Default working directory")
+    pb.add_argument("--sandbox", default="workspace-write", choices=["read-only", "workspace-write", "danger-full-access"])
+    pb.add_argument("--model", default=None, help="Default model for subagents")
+    pb.add_argument("--thread", default=None, help="Parent thread ID (default: $CODEX_THREAD_ID)")
+    pb.add_argument("--no-wake", action="store_true", help="Disable wakeup")
+    pb.add_argument("--json", action="store_true", help="JSON output")
+
+    # list
+    pl = sub.add_parser("list", help="List running and recent tasks (or batches)")
+    pl.add_argument("--running", action="store_true", help="Only show active tasks")
+    pl.add_argument("--status", default=None, help="Filter by status")
+    pl.add_argument("--thread", default=None, help="Filter by thread ID")
+    pl.add_argument("--batch", default=None, help="Filter by batch ID")
+    pl.add_argument("--batches", action="store_true", help="List batches instead of individual tasks")
+    pl.add_argument("--limit", type=int, default=20, help="Max items to show")
+    pl.add_argument("--json", action="store_true", help="JSON output")
+
+    # status
+    ps = sub.add_parser("status", help="Inspect task metadata and bounded log tail")
+    ps.add_argument("task_id")
+    ps.add_argument("--tail", type=int, default=25, help="Tail lines to display")
+    ps.add_argument("--max-chars", type=int, default=2500, help="Max log chars")
+    ps.add_argument("--no-consume", action="store_true", help="Do not suppress pending wakeup when inspecting")
+    ps.add_argument("--json", action="store_true", help="JSON output")
+
+    # logs
+    plg = sub.add_parser("logs", help="Read bounded task logs")
+    plg.add_argument("task_id")
+    plg.add_argument("--tail", type=int, default=60, help="Tail lines (default: 60)")
+    plg.add_argument("--head", type=int, default=0, help="Head lines (if >0, reads from start)")
+    plg.add_argument("--offset", type=int, default=None, help="Read from byte offset")
+    plg.add_argument("--max-chars", type=int, default=4000, help="Max output chars")
+    plg.add_argument("--no-consume", action="store_true", help="Do not suppress pending wakeup")
+    plg.add_argument("--json", action="store_true", help="JSON output")
+
+    # send-input
+    psi = sub.add_parser("send-input", help="Send stdin bytes to a running background task")
+    psi.add_argument("task_id")
+    psi.add_argument("--text", default=None, help="Text to write to stdin")
+    psi.add_argument("--newline", action="store_true", help="Append newline if missing")
+    psi.add_argument("--stdin", action="store_true", help="Read payload from this CLI's stdin")
+    psi.add_argument("--eof", action="store_true", help="Close child stdin after writing")
+    psi.add_argument("--secret", action="store_true", help="Redact log audit marker")
+    psi.add_argument("--json", action="store_true", help="JSON output")
+
+    # kill
+    pk = sub.add_parser("kill", help="Terminate a task and its entire process tree (suppresses ghost wakeup)")
+    pk.add_argument("task_id")
+    pk.add_argument("--grace-sec", type=float, default=3.0, help="Grace period before force kill")
+    pk.add_argument("--force", action="store_true", help="Force kill immediately")
+    pk.add_argument("--json", action="store_true", help="JSON output")
+
+    # kill-batch
+    pkb = sub.add_parser("kill-batch", help="Terminate all tasks in a batch and suppress batch wakeup")
+    pkb.add_argument("batch_id")
+    pkb.add_argument("--grace-sec", type=float, default=3.0)
+    pkb.add_argument("--force", action="store_true")
+    pkb.add_argument("--json", action="store_true")
+
+    # doctor
+    pd = sub.add_parser("doctor", help="Diagnose codex binary, app-server daemon, skill, and wakeup health")
+    pd.add_argument("--json", action="store_true")
+
+    # install-skill
+    pis = sub.add_parser("install-skill", help="Install the bundled Codex Skill into $CODEX_HOME/skills/codex-async")
+    pis.add_argument("--json", action="store_true")
+
+    return p
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    state_dir = get_state_dir(override=args.state_dir, codex_home=args.codex_home)
+    store = TaskStore(get_db_path(state_dir))
+
+    dispatch = {
+        "run": _cmd_run,
+        "agent": _cmd_agent,
+        "batch": _cmd_batch,
+        "list": _cmd_list,
+        "status": _cmd_status,
+        "logs": _cmd_logs,
+        "send-input": _cmd_send_input,
+        "kill": _cmd_kill,
+        "kill-batch": _cmd_kill_batch,
+        "doctor": _cmd_doctor,
+        "install-skill": _cmd_install_skill,
+    }
+    try:
+        return dispatch[args.subcommand](args, store, state_dir)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

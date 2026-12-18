@@ -1,0 +1,593 @@
+"""Cross-platform automated test suite for codex-async (runs on Windows, Linux, macOS, WSL)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from codex_async.paths import _is_windows_interop_path, get_db_path, read_bounded_log
+from codex_async.proc import is_pid_alive
+from codex_async.store import TaskStore
+
+FAKE_CODEX_SCRIPT = textwrap.dedent(
+    """\
+    import json, os, sys, time
+    from pathlib import Path
+
+    log_file = Path(os.environ["FAKE_CODEX_LOG"])
+    args = sys.argv[1:]
+    if not args:
+        sys.exit(2)
+
+    sub = args[0]
+    if sub == "--version":
+        print("codex-cli 0.178.0-mock")
+        sys.exit(0)
+
+    if sub == "queue":
+        thread = None
+        msg = None
+        resume = "--resume" in args
+        i = 1
+        while i < len(args):
+            if args[i] == "--thread" and i + 1 < len(args):
+                thread = args[i + 1]
+                i += 2
+            elif args[i] == "--message" and i + 1 < len(args):
+                msg = args[i + 1]
+                i += 2
+            else:
+                i += 1
+        rec = {
+            "cmd": "queue",
+            "time": time.time(),
+            "thread": thread,
+            "resume": resume,
+            "message": msg,
+            "codex_home": os.environ.get("CODEX_HOME"),
+        }
+        with log_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\\n")
+        print("queued ok")
+        sys.exit(0)
+
+    if sub == "exec":
+        out_file = None
+        i = 1
+        while i < len(args):
+            if args[i] in ("-o", "--output-last-message") and i + 1 < len(args):
+                out_file = Path(args[i + 1])
+                i += 2
+            else:
+                i += 1
+        prompt = sys.stdin.read()
+        # Optional simulated delay embedded in prompt: SLEEP=<sec>
+        for token in prompt.split():
+            if token.startswith("SLEEP="):
+                time.sleep(float(token.split("=", 1)[1]))
+        env_thread_leaked = os.environ.get("CODEX_THREAD_ID")
+        report = f"SUBAGENT_DONE prompt={prompt.strip()} leaked_thread={env_thread_leaked}"
+        if out_file is not None:
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(report + "\\n", encoding="utf-8")
+        print(f"exec log line for: {prompt.strip()}")
+        if "FAIL_NOW" in prompt:
+            sys.exit(7)
+        sys.exit(0)
+
+    sys.exit(1)
+    """
+)
+
+
+class CodexAsyncTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="codex_async_test_")
+        self.tmp_dir = Path(self._tmp.name)
+        self.state_dir = self.tmp_dir / "state"
+        self.codex_home = self.tmp_dir / "codex_home"
+        self.codex_home.mkdir(parents=True, exist_ok=True)
+        self.fake_codex = self.tmp_dir / "fake_codex.py"
+        self.fake_codex.write_text(FAKE_CODEX_SCRIPT, encoding="utf-8")
+        self.fake_log = self.tmp_dir / "fake_codex_events.jsonl"
+
+    def tearDown(self) -> None:
+        # Ensure no lingering background processes keep files open on Windows
+        try:
+            db = get_db_path(self.state_dir)
+            if db.exists():
+                store = TaskStore(db)
+                for t in store.list_tasks(include_finished=False, limit=50):
+                    self.run_cli("kill", t["task_id"], "--force", check=False)
+                time.sleep(0.15)
+        except Exception:
+            pass
+        try:
+            self._tmp.cleanup()
+        except Exception:
+            pass
+
+    def run_cli(
+        self,
+        *args: str,
+        thread_id: str = "thread-test-001",
+        debounce_sec: float = 0.2,
+        check: bool = False,
+        stdin_text: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        env["CODEX_HOME"] = str(self.codex_home)
+        env["CODEX_ASYNC_HOME"] = str(self.state_dir)
+        env["CODEX_THREAD_ID"] = thread_id
+        env["CODEX_ASYNC_DEBOUNCE_SEC"] = str(debounce_sec)
+        env["CODEX_ASYNC_MAX_DEBOUNCE_SEC"] = str(max(debounce_sec * 2.5, 0.5))
+        env["FAKE_CODEX_LOG"] = str(self.fake_log)
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "codex_async.cli",
+            "--state-dir",
+            str(self.state_dir),
+            "--codex-home",
+            str(self.codex_home),
+            "--codex-bin",
+            str(self.fake_codex),
+            *args,
+        ]
+        res = subprocess.run(
+            cmd,
+            input=stdin_text,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=30,
+        )
+        if check and res.returncode != 0:
+            self.fail(f"CLI failed ({res.returncode}): {cmd}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        return res
+
+    def read_wakeups(self) -> list[dict]:
+        if not self.fake_log.exists():
+            return []
+        out = []
+        for line in self.fake_log.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                out.append(json.loads(line))
+        return out
+
+    def wait_for_wakeups(self, expected: int, timeout: float = 12.0) -> list[dict]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            events = self.read_wakeups()
+            if len(events) >= expected:
+                return events
+            time.sleep(0.1)
+        return self.read_wakeups()
+
+    def wait_for_task_terminal(self, task_id: str, timeout: float = 12.0) -> dict:
+        store = TaskStore(get_db_path(self.state_dir))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            t = store.get_task(task_id)
+            if t and t["status"] in ("completed", "failed", "killed", "orphaned"):
+                return t
+            time.sleep(0.08)
+        return store.get_task(task_id) or {}
+
+    # ---------- Tests ----------
+
+    def test_01_sync_fast_command_returns_directly_without_wakeup(self) -> None:
+        res = self.run_cli(
+            "run",
+            "--wait-ms",
+            "4000",
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            "print('hello-sync')",
+            check=True,
+        )
+        data = json.loads(res.stdout)
+        self.assertEqual(data["mode"], "sync")
+        self.assertEqual(data["status"], "completed")
+        self.assertEqual(data["exit_code"], 0)
+        self.assertIn("hello-sync", data["output"])
+
+        time.sleep(0.6)
+        self.assertEqual(self.read_wakeups(), [], "Sync task must NOT trigger async wakeup")
+        store = TaskStore(get_db_path(self.state_dir))
+        t = store.get_task(data["task_id"])
+        self.assertEqual(t["wakeup_status"], "suppressed_sync")
+
+    def test_02_async_success_and_failure_wakeups(self) -> None:
+        # Success case
+        res = self.run_cli(
+            "run",
+            "--wait-ms",
+            "150",
+            "--name",
+            "slow-ok",
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            "import time; time.sleep(0.8); print('DONE_OK_MARKER')",
+            thread_id="thread-ok",
+            check=True,
+        )
+        data = json.loads(res.stdout)
+        self.assertEqual(data["mode"], "async")
+        self.assertTrue(data["wakeup_armed"])
+
+        wakeups = self.wait_for_wakeups(1)
+        self.assertEqual(len(wakeups), 1)
+        self.assertEqual(wakeups[0]["thread"], "thread-ok")
+        self.assertTrue(wakeups[0]["resume"])
+        self.assertIn(data["task_id"], wakeups[0]["message"])
+        self.assertIn("exit_code: 0", wakeups[0]["message"])
+        self.assertIn("DONE_OK_MARKER", wakeups[0]["message"])
+
+        # Failure case
+        res2 = self.run_cli(
+            "run",
+            "--wait-ms",
+            "0",
+            "--name",
+            "slow-fail",
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            "import sys, time; time.sleep(0.4); print('BOOM_ERR', file=sys.stderr); sys.exit(42)",
+            thread_id="thread-fail",
+            check=True,
+        )
+        data2 = json.loads(res2.stdout)
+        wakeups = self.wait_for_wakeups(2)
+        self.assertEqual(len(wakeups), 2)
+        w2 = wakeups[1]
+        self.assertEqual(w2["thread"], "thread-fail")
+        self.assertIn("status: failed | exit_code: 42", w2["message"])
+        self.assertIn("BOOM_ERR", w2["message"])
+
+    def test_03_kill_suppresses_ghost_wakeup_and_kills_child_tree(self) -> None:
+        grandchild_pid_file = self.tmp_dir / "grandchild.pid"
+        parent_code = (
+            "import subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(grandchild_pid_file)!r}, 'w').write(str(p.pid))\n"
+            "time.sleep(60)\n"
+        )
+        res = self.run_cli(
+            "run",
+            "--wait-ms",
+            "0",
+            "--name",
+            "killable-tree",
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            parent_code,
+            thread_id="thread-kill",
+            check=True,
+        )
+        task_id = json.loads(res.stdout)["task_id"]
+
+        # Wait for grandchild PID to be written
+        deadline = time.monotonic() + 8.0
+        while not grandchild_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(grandchild_pid_file.exists(), "Grandchild process did not start")
+        gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+        self.assertTrue(is_pid_alive(gc_pid))
+
+        kres = self.run_cli("kill", task_id, "--grace-sec", "0.3", "--json", check=True)
+        kdata = json.loads(kres.stdout)
+        self.assertTrue(kdata["ok"])
+        self.assertEqual(kdata["status"], "killed")
+        self.assertEqual(kdata["wakeup_status"], "suppressed_killed")
+
+        # Verify grandchild process tree was killed too
+        time.sleep(0.3)
+        self.assertFalse(is_pid_alive(gc_pid), "Grandchild process should have been terminated with tree")
+
+        # Verify ZERO ghost wakeups arrive
+        time.sleep(0.7)
+        self.assertEqual(self.read_wakeups(), [], "Killed task must NEVER emit a ghost wakeup")
+
+    def test_04_daemon_mode_never_triggers_wakeup(self) -> None:
+        res = self.run_cli(
+            "run",
+            "--daemon",
+            "--name",
+            "short-daemon",
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            "import time; print('daemon up', flush=True); time.sleep(0.4)",
+            thread_id="thread-daemon",
+            check=True,
+        )
+        data = json.loads(res.stdout)
+        self.assertEqual(data["mode"], "daemon")
+        self.assertFalse(data["wakeup_armed"])
+        t = self.wait_for_task_terminal(data["task_id"])
+        self.assertEqual(t["status"], "completed")
+        self.assertEqual(t["wakeup_status"], "suppressed_daemon")
+        time.sleep(0.6)
+        self.assertEqual(self.read_wakeups(), [])
+
+    def test_05_concurrent_completions_coalesce_into_single_wakeup(self) -> None:
+        tids = []
+        for idx in range(3):
+            res = self.run_cli(
+                "run",
+                "--wait-ms",
+                "0",
+                "--name",
+                f"burst-{idx}",
+                "--json",
+                "--",
+                sys.executable,
+                "-c",
+                f"import time; time.sleep(0.5); print('BURST_{idx}')",
+                thread_id="thread-coalesce",
+                debounce_sec=0.8,
+                check=True,
+            )
+            tids.append(json.loads(res.stdout)["task_id"])
+
+        wakeups = self.wait_for_wakeups(1, timeout=12.0)
+        time.sleep(1.0)
+        wakeups = self.read_wakeups()
+        self.assertEqual(len(wakeups), 1, f"Expected 1 coalesced wakeup, got {len(wakeups)}: {wakeups}")
+        msg = wakeups[0]["message"]
+        self.assertIn("3 background events coalesced", msg)
+        for tid in tids:
+            self.assertIn(tid, msg)
+
+    def test_06_log_truncation_and_ansi_stripping(self) -> None:
+        noisy_code = (
+            "for i in range(4000):\n"
+            "    print(f'\\x1b[32mline-{i:04d} ' + 'X'*60 + '\\x1b[0m')\n"
+            "print('FINAL_MARKER_9999')\n"
+        )
+        res = self.run_cli(
+            "run",
+            "--wait-ms",
+            "0",
+            "--name",
+            "noisy-job",
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            noisy_code,
+            thread_id="thread-trunc",
+            check=True,
+        )
+        task_id = json.loads(res.stdout)["task_id"]
+        wakeups = self.wait_for_wakeups(1)
+        self.assertEqual(len(wakeups), 1)
+        msg = wakeups[0]["message"]
+        self.assertLessEqual(len(msg), 2500, "Wakeup message exceeded context cap")
+        self.assertNotIn("\x1b[", msg, "ANSI escape sequences should be stripped")
+        self.assertIn("FINAL_MARKER_9999", msg)
+
+        lres = self.run_cli("logs", task_id, "--tail", "15", "--max-chars", "400", "--json", check=True)
+        ldata = json.loads(lres.stdout)
+        self.assertTrue(ldata["truncated"])
+        self.assertLessEqual(len(ldata["text"]), 420)
+        self.assertIn("FINAL_MARKER_9999", ldata["text"])
+
+    def test_07_send_input_delivers_stdin_to_running_task(self) -> None:
+        interactive_code = (
+            "import sys\n"
+            "print('WAITING_FOR_INPUT', flush=True)\n"
+            "line = sys.stdin.readline()\n"
+            "print('RECEIVED:' + line.strip(), flush=True)\n"
+        )
+        res = self.run_cli(
+            "run",
+            "--wait-ms",
+            "0",
+            "--name",
+            "interactive",
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            interactive_code,
+            thread_id="thread-stdin",
+            check=True,
+        )
+        task_id = json.loads(res.stdout)["task_id"]
+        store = TaskStore(get_db_path(self.state_dir))
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            t = store.get_task(task_id)
+            if t and t.get("control_path") and Path(t["control_path"]).exists():
+                break
+            time.sleep(0.05)
+
+        sres = self.run_cli("send-input", task_id, "--text", "confirm-yes", "--newline", "--json", check=True)
+        sdata = json.loads(sres.stdout)
+        self.assertTrue(sdata["ok"])
+
+        wakeups = self.wait_for_wakeups(1)
+        self.assertEqual(len(wakeups), 1)
+        self.assertIn("RECEIVED:confirm-yes", wakeups[0]["message"])
+
+    def test_08_notify_timeout_reminder_and_exit_wakeup(self) -> None:
+        res = self.run_cli(
+            "run",
+            "--wait-ms",
+            "0",
+            "--notify-timeout",
+            "1",
+            "--name",
+            "long-reminder",
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            "import time; print('working...', flush=True); time.sleep(2.4); print('all-done', flush=True)",
+            thread_id="thread-timeout",
+            debounce_sec=0.15,
+            check=True,
+        )
+        task_id = json.loads(res.stdout)["task_id"]
+        wakeups = self.wait_for_wakeups(2, timeout=12.0)
+        self.assertEqual(len(wakeups), 2, f"Expected reminder + exit wakeup, got {wakeups}")
+        self.assertIn("[codex-async reminder]", wakeups[0]["message"])
+        self.assertIn(task_id, wakeups[0]["message"])
+        self.assertIn("[codex-async wakeup]", wakeups[1]["message"])
+        self.assertIn("all-done", wakeups[1]["message"])
+
+    def test_09_manual_status_consumption_suppresses_pending_wakeup(self) -> None:
+        res = self.run_cli(
+            "run",
+            "--wait-ms",
+            "0",
+            "--name",
+            "manual-consume",
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            "import time; time.sleep(0.3); print('quick-async')",
+            thread_id="thread-manual",
+            debounce_sec=2.0,
+            check=True,
+        )
+        task_id = json.loads(res.stdout)["task_id"]
+        t = self.wait_for_task_terminal(task_id)
+        self.assertEqual(t["status"], "completed")
+
+        # Inspect status while wakeup is still debouncing -> suppresses duplicate wakeup
+        sres = self.run_cli("status", task_id, "--json", check=True)
+        sdata = json.loads(sres.stdout)
+        self.assertEqual(sdata["consumed_by"], "manual")
+        self.assertEqual(sdata["wakeup_status"], "suppressed_manual")
+
+        time.sleep(2.4)
+        self.assertEqual(self.read_wakeups(), [], "Manually consumed task should not fire duplicate wakeup")
+
+    def test_10_subagent_dispatch_and_aggregated_batch_wakeup(self) -> None:
+        # Single subagent
+        ares = self.run_cli(
+            "agent",
+            "--role",
+            "Security Reviewer",
+            "--sandbox",
+            "read-only",
+            "--prompt",
+            "Audit auth module",
+            "--json",
+            thread_id="thread-agent",
+            check=True,
+        )
+        adata = json.loads(ares.stdout)
+        self.assertEqual(adata["mode"], "async_subagent")
+        wakeups = self.wait_for_wakeups(1)
+        self.assertEqual(len(wakeups), 1)
+        wmsg = wakeups[0]["message"]
+        self.assertIn("Background subagent finished", wmsg)
+        self.assertIn("Security Reviewer", wmsg)
+        self.assertIn("SUBAGENT_DONE prompt=Audit auth module leaked_thread=None", wmsg)
+
+        # Mixed parallel batch (2 subagents + 1 command) -> ONE aggregated wakeup
+        spec = [
+            {"type": "agent", "role": "Worker A", "prompt": "SLEEP=0.2 Check module A"},
+            {"type": "agent", "role": "Worker B", "prompt": "SLEEP=0.9 Check module B"},
+            {"type": "cmd", "name": "Unit Check", "cmd": [sys.executable, "-c", "import time; time.sleep(0.4); print('CMD_BATCH_OK')"]},
+        ]
+        bres = self.run_cli(
+            "batch",
+            "--name",
+            "mixed-fanout",
+            "--spec",
+            "-",
+            "--wake-mode",
+            "all",
+            "--json",
+            stdin_text=json.dumps(spec),
+            thread_id="thread-batch",
+            check=True,
+        )
+        bdata = json.loads(bres.stdout)
+        self.assertEqual(bdata["total_count"], 3)
+        batch_id = bdata["batch_id"]
+
+        # Wait for all 3 tasks + aggregated wakeup
+        wakeups = self.wait_for_wakeups(2, timeout=14.0)
+        time.sleep(0.8)
+        wakeups = self.read_wakeups()
+        self.assertEqual(len(wakeups), 2, f"Expected exactly 1 batch wakeup (total 2), got {len(wakeups)}")
+        bmsg = wakeups[1]["message"]
+        self.assertIn(batch_id, bmsg)
+        self.assertIn("3/3 succeeded", bmsg)
+        self.assertIn("Worker A", bmsg)
+        self.assertIn("Worker B", bmsg)
+        self.assertIn("CMD_BATCH_OK", bmsg)
+
+    def test_11_kill_batch_suppresses_wakeup(self) -> None:
+        spec = [
+            {"type": "cmd", "name": "hang-1", "cmd": [sys.executable, "-c", "import time; time.sleep(60)"]},
+            {"type": "cmd", "name": "hang-2", "cmd": [sys.executable, "-c", "import time; time.sleep(60)"]},
+        ]
+        bres = self.run_cli(
+            "batch",
+            "--name",
+            "cancel-me",
+            "--spec",
+            "-",
+            "--json",
+            stdin_text=json.dumps(spec),
+            thread_id="thread-kill-batch",
+            check=True,
+        )
+        batch_id = json.loads(bres.stdout)["batch_id"]
+        time.sleep(0.4)
+        kres = self.run_cli("kill-batch", batch_id, "--grace-sec", "0.2", "--json", check=True)
+        kdata = json.loads(kres.stdout)
+        self.assertEqual(len(kdata["killed"]), 2)
+        time.sleep(0.7)
+        self.assertEqual(self.read_wakeups(), [], "Cancelled batch must NOT wake thread")
+
+    def test_12_wsl_interop_filter_and_bounded_reader(self) -> None:
+        self.assertTrue(_is_windows_interop_path("/mnt/c/Users/foo/AppData/Roaming/npm/codex"))
+        self.assertTrue(_is_windows_interop_path("/mnt/d/tools/codex.exe"))
+        self.assertFalse(_is_windows_interop_path("/home/alice/.nvm/versions/node/v24/bin/codex"))
+        self.assertFalse(_is_windows_interop_path("/opt/homebrew/bin/codex"))
+
+        big = self.tmp_dir / "big.log"
+        big.write_text("\n".join(f"row-{i}" for i in range(5000)) + "\n", encoding="utf-8")
+        res = read_bounded_log(big, tail_lines=5, max_chars=200)
+        self.assertTrue(res["truncated"])
+        self.assertIn("row-4999", res["text"])
+        self.assertNotIn("row-0\n", res["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

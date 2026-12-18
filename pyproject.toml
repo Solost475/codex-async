@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codex-async"
+version = "0.1.0"
+description = "Zero-dependency Antigravity-style async task/subagent supervisor and event-driven reactive wakeup for OpenAI Codex (Linux, macOS, WSL, Windows)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["codex", "openai", "async", "reactive-wakeup", "supervisor", "subagent", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+
+[project.scripts]
+codex-async = "codex_async.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Solost475/codex-async"
+Repository = "https://github.com/Solost475/codex-async"
+Issues = "https://github.com/Solost475/codex-async/issues"
+
+[tool.setuptools.packages.find]
+include = ["codex_async*"]
+
+[tool.setuptools.package-data]
+codex_async = ["skill_template/SKILL.md"]
