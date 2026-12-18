@@ -1,24 +1,20 @@
 # codex-async
 
-**简体中文** · [English](README.en.md) · [快速上手](#快速上手) · [工作原理](#工作原理) · [常见问题](#常见问题)
-
-**让 Codex 在后台跑训练、构建和测试，任务结束后自动唤醒原对话，继续下一步。**
-
-你可以离开，也可以继续聊天。等待期间，Codex 无需反复调用模型查进度，节省 token 和上下文。完整日志留在本机，原对话只收到退出码、耗时、摘要和日志路径。
-
-> 用 $codex-async 在后台训练模型。完成后检查 checkpoint，确认能加载再跑评测，最后把结果发回这里。
-
-**实测** · 在 WSL 上并行跑本地回归测试和 GitHub CI 监控。第一项用时 27 秒，整个批次用时 48.8 秒。两个任务合计只唤醒原对话 **1 次**，Codex 随后核对了 6 项 CI 结果。[查看 CI 记录](https://github.com/Solost475/codex-async/actions/runs/50234527508)
+**简体中文** · [English](README.en.md) · [安装](#安装) · [快速上手](#快速上手) · [工作原理](#工作原理) · [常见问题](#常见问题)
 
 [![CI](https://github.com/Solost475/codex-async/actions/workflows/ci.yml/badge.svg)](https://github.com/Solost475/codex-async/actions/workflows/ci.yml)
 
-## 快速上手
+`codex-async` 让 Codex CLI 和 Desktop 在后台运行长任务。**任务结束后，结果会自动送回原对话，Codex 可以接着执行下一步。**
 
-项目借鉴了 Google Antigravity 的异步任务机制，支持 Codex CLI 和 Desktop，适用于 Linux、macOS、Windows 和 WSL2。只需 Python 3.10+ 标准库和已登录的 Codex CLI。自动唤醒需要 CLI 支持 `codex app-server proxy` 或 `codex queue --resume`。
+- 构建、测试或训练期间，Codex 可以结束当前回合，**省去轮询进度消耗的 token**。
+- **完整日志保存在本地**，对话里只显示退出码、耗时、摘要和日志路径。
+- 多个命令或子 Agent 可以并行运行，**全部结束后只唤醒一次**。
 
-### 1. 安装到 Codex 执行命令的环境
+## 安装
 
-如果桌面端连接的是 WSL，请在对应的 WSL 发行版里运行下面的命令。
+需要 Git、Python 3.10+ 和已登录的 Codex CLI。`codex-async` 只依赖 Python 标准库。自动唤醒需要 CLI 支持 `codex app-server proxy` 或 `codex queue --resume`。
+
+### macOS 和 Linux（Ubuntu 等）
 
 ```bash
 git clone https://github.com/Solost475/codex-async.git
@@ -26,14 +22,20 @@ cd codex-async
 python3 install.py
 ```
 
-在 Windows PowerShell 里，将最后一行换成 `python install.py`。用 `python install.py --wsl` 可以同时安装到 Windows 和默认 WSL 发行版。
+### Windows (PowerShell)
 
-安装器会把启动脚本放到 `~/.local/bin`，安装 [Codex 技能](codex_async/skill_template/SKILL.md)，并运行 `codex-async doctor`。如果提示找不到启动脚本，把该目录加入 `PATH`。
+```powershell
+git clone https://github.com/Solost475/codex-async.git
+cd codex-async
+python install.py
+```
+
+安装脚本会配置命令行工具和 [Codex 技能](codex_async/skill_template/SKILL.md)，并自动运行 `codex-async doctor`。如果终端找不到命令，请将启动脚本所在目录加入 `PATH`。macOS 和 Linux 使用 `~/.local/bin`，Windows 使用 `%USERPROFILE%\.local\bin`。
 
 <details>
 <summary>使用 uv 或 pip 安装</summary>
 
-任选一种包管理器。
+任选一种包管理器。Windows 上可将下方示例中的 `python3` 换成 `python`。
 
 ```bash
 uv tool install git+https://github.com/Solost475/codex-async.git
@@ -52,29 +54,21 @@ codex-async doctor
 
 </details>
 
-### 2. 在对话里试一次
+## 快速上手
 
-用 Codex 打开这个仓库，发送下面这句话就能体验完整流程。
+用 Codex 打开这个仓库，在对话里输入下面的请求。
 
-> 用 $codex-async 在后台跑这个仓库的单元测试。启动后结束当前回合，等结果回来再告诉我跑了多少项、哪些失败了。
+> 用 $codex-async 在后台运行单元测试。完成后汇总通过和失败的数量，并分析失败原因。
 
-也可以让 Codex 直接执行这条命令。Windows 上用 `python` 替换 `python3`。
+也可以让 Codex 在终端执行以下命令。Windows 上可将 `python3` 换成 `python`。
 
 ```bash
 codex-async run --wait-ms 0 --name tests -- python3 -m unittest discover -s tests
 ```
 
-### 3. 确认原对话能自动继续
+`--wait-ms 0` 让任务立即转入后台。启动信息中的 `reactive wakeup armed` 表示已启用自动唤醒。你可以继续聊天，测试结束后 Codex 会在原对话里汇总结果。
 
-启动信息中的 `reactive wakeup armed` 表示已启用回传。任务结束时，Codex 会在原对话里检查结果，继续你已交代的下一步。多个任务可以合并成一份清单。
-
-```text
-2/2 steps
-- [x] GitHub CI
-- [x] Long-path IPC regression tests
-```
-
-Codex 通常会给它启动的命令传入 `CODEX_THREAD_ID`。如果从外部终端启动，请在 `--` 前加上 `--thread THREAD_ID` 指定目标对话。没有目标对话时，任务仍会运行，结果保存在本机。
+Codex 通常会为命令设置 `CODEX_THREAD_ID`。从外部终端启动时，在 `--` 前加上 `--thread THREAD_ID` 指定目标对话。未指定对话时，任务仍会运行，结果保存在本地。
 
 ## 选择唤醒时机
 
@@ -163,7 +157,7 @@ sequenceDiagram
 
 ### 对话计划
 
-[Codex 技能](codex_async/skill_template/SKILL.md) 会为多阶段任务记录计划。客户端提供原生计划工具时优先使用它，其他情况下在对话里显示清单。一次训练可以经历多次重试。即使进程正常退出，Codex 也要检查 checkpoint 后才把这一步标为完成。
+[Codex 技能](codex_async/skill_template/SKILL.md) 会为多阶段任务记录计划。客户端提供原生计划工具时优先使用它，其他情况下在对话里显示清单。同一步骤可以包含多次尝试。例如，构建命令退出后，Codex 可以先验证生成的安装包，再将构建步骤标记为完成。
 
 | 计划状态 | 含义 |
 | --- | --- |
@@ -226,7 +220,12 @@ python3 -m unittest discover -s tests -v
 
 ## 卸载
 
-通过 `install.py` 安装的用户可以运行 `python3 install.py --uninstall`，保留日志和历史记录。加上 `--purge` 会一并删除本地状态。
+使用 `install.py` 安装后，在仓库根目录运行对应命令即可卸载。默认保留日志和历史记录，加上 `--purge` 会一并删除本地状态。
+
+| 平台 | 命令 |
+| --- | --- |
+| macOS / Linux | `python3 install.py --uninstall` |
+| Windows | `python install.py --uninstall` |
 
 ## 许可证
 

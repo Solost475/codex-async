@@ -1,24 +1,20 @@
 # codex-async
 
-[简体中文](README.md) · **English** · [Quick start](#quick-start) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting)
-
-**Run training, builds, and tests in the background. When a job finishes, Codex wakes up in the same conversation and continues with the next step.**
-
-Step away or keep chatting. Codex can end its turn while it waits, saving the tokens and context that polling would use. Full logs stay local. Codex receives the exit code, elapsed time, a short excerpt, and the log path.
-
-> Use $codex-async to train the model in the background. When it finishes, check that the checkpoint loads, then run evaluation and report the results here.
-
-**In a WSL run**, a local regression suite finished in 27 seconds while a GitHub CI watcher ran alongside it. The batch took 48.8 seconds and woke the original conversation **once**. Codex then verified all six CI jobs. [View the CI run](https://github.com/Solost475/codex-async/actions/runs/50234527508)
+[简体中文](README.md) · **English** · [Installation](#installation) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting)
 
 [![CI](https://github.com/Solost475/codex-async/actions/workflows/ci.yml/badge.svg)](https://github.com/Solost475/codex-async/actions/workflows/ci.yml)
 
-## Quick start
+`codex-async` runs long jobs in the background for Codex CLI and Desktop. **When a job finishes, the result returns to the original conversation so Codex can continue with the next step.**
 
-Inspired by Google Antigravity’s asynchronous tasks, the project works with Codex CLI and Desktop on Linux, macOS, Windows, and WSL2. It needs only the Python 3.10+ standard library and a signed-in Codex CLI. Automatic wakeups require support for `codex app-server proxy` or `codex queue --resume`.
+- Codex can end its turn during builds, tests, or training runs, **saving the tokens spent on repeated progress checks**.
+- **Full logs stay local.** The conversation receives the exit code, elapsed time, a short summary, and the log path.
+- Run multiple commands or subagents in parallel and **wake the conversation once** when they all finish.
 
-### 1. Install where Codex runs commands
+## Installation
 
-If Desktop connects to WSL, run these commands inside that WSL distribution.
+Requires Git, Python 3.10+, and a signed-in Codex CLI. `codex-async` uses only the Python standard library. Automatic wakeups require support for `codex app-server proxy` or `codex queue --resume`.
+
+### macOS and Linux (including Ubuntu)
 
 ```bash
 git clone https://github.com/Solost475/codex-async.git
@@ -26,14 +22,20 @@ cd codex-async
 python3 install.py
 ```
 
-In Windows PowerShell, replace the last line with `python install.py`. Use `python install.py --wsl` to install on Windows and in the default WSL distribution together.
+### Windows (PowerShell)
 
-The installer creates the launcher in `~/.local/bin`, installs the [Codex skill](codex_async/skill_template/SKILL.md), and runs `codex-async doctor`. Add the launcher directory to `PATH` if the installer reports it missing.
+```powershell
+git clone https://github.com/Solost475/codex-async.git
+cd codex-async
+python install.py
+```
+
+The installer sets up the CLI and [Codex skill](codex_async/skill_template/SKILL.md), then runs `codex-async doctor`. If your shell cannot find the command, add the launcher directory to `PATH`. Use `~/.local/bin` on macOS and Linux or `%USERPROFILE%\.local\bin` on Windows.
 
 <details>
 <summary>Install with uv or pip</summary>
 
-Choose one package manager.
+Choose one package manager. On Windows, use `python` in place of `python3` in the examples below.
 
 ```bash
 uv tool install git+https://github.com/Solost475/codex-async.git
@@ -52,27 +54,19 @@ codex-async doctor
 
 </details>
 
-### 2. Try it in a chat
+## Quick start
 
-Open this repository in Codex and send this prompt to try the full workflow.
+Open this repository in Codex and try this prompt.
 
-> Use $codex-async to run this repository’s unit tests in the background. End the turn after launch. When the result arrives, tell me how many tests ran and which ones failed.
+> Use $codex-async to run the unit tests in the background. When they finish, report how many passed and failed, and explain any failures.
 
-You can also ask Codex to run this command directly. Use `python` in place of `python3` on Windows.
+You can also ask Codex to run the following command in its shell. The examples use `python3`. On Windows, use `python`.
 
 ```bash
 codex-async run --wait-ms 0 --name tests -- python3 -m unittest discover -s tests
 ```
 
-### 3. Confirm the conversation resumes
-
-Look for `reactive wakeup armed` in the launch output. On completion, Codex checks the result in the original conversation and continues the next step you requested. A batch can return a single checklist.
-
-```text
-2/2 steps
-- [x] GitHub CI
-- [x] Long-path IPC regression tests
-```
+`--wait-ms 0` starts the job in the background immediately. Look for `reactive wakeup armed` in the launch output. You can keep chatting while the tests run. Codex reports the results in the original conversation when they finish.
 
 Codex normally supplies `CODEX_THREAD_ID` to its shell. From an external terminal, add `--thread THREAD_ID` before `--` to target an existing conversation. With no target thread, the job still runs and records its result locally.
 
@@ -163,7 +157,7 @@ The [native client](codex_async/app_server.py) sends `turn/start.toolOutput` thr
 
 ### Conversation plans
 
-The [Codex skill](codex_async/skill_template/SKILL.md) records a plan for multi-stage work. It uses the host’s plan tool when available and otherwise shows a checklist in chat. A training step can span multiple retries. Even after a successful exit, Codex checks the checkpoint before marking that step complete.
+The [Codex skill](codex_async/skill_template/SKILL.md) records a plan for multi-stage work. It uses the host’s plan tool when available and otherwise shows a checklist in chat. A step can span several attempts. For example, after a build exits, Codex can verify the package before marking the build step complete.
 
 | Plan state | Meaning |
 | --- | --- |
@@ -226,7 +220,12 @@ python3 -m unittest discover -s tests -v
 
 ## Uninstall
 
-For installations made with `install.py`, run `python3 install.py --uninstall` to keep logs and history. Add `--purge` to delete the local state as well.
+If you used `install.py`, run the command for your platform from the repository root. Logs and history are preserved by default. Add `--purge` to remove local state as well.
+
+| Platform | Command |
+| --- | --- |
+| macOS / Linux | `python3 install.py --uninstall` |
+| Windows | `python install.py --uninstall` |
 
 ## License
 
