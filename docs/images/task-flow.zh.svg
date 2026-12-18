@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="396" viewBox="0 0 840 396" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">codex-async 任务执行流程</title>
+  <desc id="desc">短任务在当前回合返回。长任务由本地进程继续运行，保存退出码和待发事件，再唤醒原对话核对结果。</desc>
+  <style>
+    svg {
+      --surface: #f7f9fe; --worker: #edf8f6; --card: #fff;
+      --line: #d4ddeb; --edge: #b2dcd4; --ink: #162741; --muted: #455873;
+      --indigo: #4953c6; --route: #6474cb; --teal: #097565; --flow: #208a78;
+      --wash: #e0f5ef;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --surface: #141c2b; --worker: #0d2528; --card: #172c32;
+        --line: #35445a; --edge: #2d5859; --ink: #eff6ff; --muted: #bdccde;
+        --indigo: #a8b1ff; --route: #929ff7; --teal: #65e3c1; --flow: #4dc9ac;
+        --wash: #19433f;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; text-anchor: middle; fill: var(--ink); }
+    .label { font-size: 18px; font-weight: 600; }
+    .heading { font-size: 21px; font-weight: 700; }
+    .note { font-size: 16px; fill: var(--muted); }
+    .icon, .wire { fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+    .wire { color: var(--flow); stroke-width: 2.6; }
+    .lane { fill: var(--teal); font-weight: 600; font-size: 17px; }
+    .step { fill: var(--card); stroke: var(--edge); stroke-width: 1.4; }
+    .front { fill: #4854c4; }
+    .front text { fill: white; }
+    .front .note { fill: #eef0ff; }
+    .small { display: none; }
+    @media (max-width: 600px) {
+      .full, .heading, .note, .lane, .front .icon { display: none; }
+      .label { font-size: 28px; }
+      .wire { stroke-width: 4; }
+      .small { display: inline; font-size: 30px; font-weight: 600; }
+      .small.route { font-size: 25px; fill: var(--teal); }
+    }
+  </style>
+
+  <rect x="1" y="1" width="838" height="394" rx="22" fill="var(--surface)"/>
+  <path d="M1 205H839V373Q839 395 817 395H23Q1 395 1 373Z" fill="var(--worker)"/>
+  <path d="M2 205H838" stroke="var(--edge)" stroke-dasharray="5 6"/>
+  <rect x="1" y="1" width="838" height="394" rx="22" stroke="var(--line)" fill="none" stroke-width="1.5"/>
+
+  <g class="icon" color="var(--indigo)" transform="translate(32 23)">
+    <path d="M4 1H20Q23 1 23 4V15Q23 18 20 18H10L4 23V18Q1 18 1 15V4Q1 1 4 1Z"/>
+    <path d="M7 8h10m-10 5h6"/>
+  </g>
+  <text x="67" y="42" class="label" style="text-anchor:start">Codex 对话</text>
+  <text x="808" y="41" class="note" style="text-anchor:end">默认等待 3 秒</text>
+  <text x="808" y="45" class="small" style="font-size:26px;text-anchor:end">默认等待 3 秒</text>
+
+  <!-- The two routes start and finish in the same thread. -->
+  <g class="front">
+    <rect x="32" y="66" width="216" height="86" rx="15"/>
+    <g class="icon" color="white" transform="translate(52 96)">
+      <path d="M4 2L22 13 4 24Z"/>
+    </g>
+    <text x="161" y="103" class="heading">提交任务</text>
+    <text x="161" y="129" class="note">附带对话 ID</text>
+
+    <rect x="592" y="66" width="216" height="86" rx="15"/>
+    <g class="icon" color="white" transform="translate(611 96)">
+      <circle cx="13" cy="13" r="12"/>
+      <path d="M7 13l4 4 8-9"/>
+    </g>
+    <text x="721" y="103" class="heading">检查结果</text>
+    <text x="721" y="129" class="note">继续下一步</text>
+    <text class="small" x="140" y="120">提交任务</text>
+    <text class="small" x="700" y="120">检查结果</text>
+  </g>
+
+  <path class="wire" style="color:var(--route)" d="M249 109H581m-9 -6 9 6-9 6"/>
+  <text x="420" y="95" class="label full" style="fill:var(--indigo)">在等待窗口内完成</text>
+  <text x="420" y="137" class="note">当前回合直接返回</text>
+  <text class="small" x="420" y="90" style="fill:var(--indigo)">直接返回</text>
+
+  <g class="wire">
+    <path d="M140 153V252m-6-9 6 9 6-9M700 261V161m-6 9 6-9 6 9"/>
+    <path d="M249 312H303m-9-6 9 6-9 6M529 312H583m-9-6 9 6-9 6"/>
+  </g>
+  <g fill="var(--surface)">
+    <rect x="42" y="186" width="196" height="38" rx="19" stroke="var(--edge)"/>
+    <rect x="602" y="186" width="196" height="38" rx="19" stroke="var(--edge)"/>
+  </g>
+  <text x="140" y="211" class="lane">任务仍在运行</text>
+  <text x="700" y="211" class="lane">唤醒原对话</text>
+  <rect x="312" y="186" width="216" height="38" rx="19" fill="var(--wash)"/>
+  <path d="M352 199v12m6-12v12" stroke="var(--teal)" stroke-width="3.5" stroke-linecap="round"/>
+  <text x="436" y="211" class="lane">主对话无需轮询</text>
+  <text class="small route" x="140" y="214">仍在运行</text>
+  <text class="small route" x="432" y="214">无需轮询</text>
+  <text class="small route" x="700" y="214">唤醒对话</text>
+
+  <!-- A detached job writes its result before dispatching the event. -->
+  <g class="step">
+    <rect x="32" y="261" width="216" height="108" rx="15"/>
+    <rect x="312" y="261" width="216" height="108" rx="15"/>
+    <rect x="592" y="261" width="216" height="108" rx="15"/>
+  </g>
+  <g class="icon" color="var(--teal)">
+    <g transform="translate(126 275)">
+      <rect width="28" height="22" rx="4"/>
+      <path d="M6 6l5 5-5 5m9 0h7"/>
+    </g>
+    <g transform="translate(420 274)">
+      <ellipse cy="5" rx="12" ry="5"/>
+      <path d="M-12 5v16c0 7 24 7 24 0V5m-24 8c0 7 24 7 24 0"/>
+    </g>
+    <path d="M687 285l26-11-9 26-5-11-12-4Zm12 4 14-15"/>
+  </g>
+  <text x="140" y="326" class="heading">后台运行</text>
+  <text x="420" y="326" class="heading">记录结果</text>
+  <text x="700" y="326" class="heading">发送通知</text>
+  <text x="140" y="352" class="note">返回任务 ID 和日志路径</text>
+  <text x="420" y="352" class="note">保存退出码和通知事件</text>
+  <text x="700" y="352" class="note">附上耗时和日志摘要</text>
+  <text class="small" x="140" y="345">后台运行</text>
+  <text class="small" x="420" y="345">记录结果</text>
+  <text class="small" x="700" y="345">发送通知</text>
+</svg>

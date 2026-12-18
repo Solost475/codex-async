@@ -146,25 +146,7 @@ codex-async kill-batch BATCH_ID
 
 ## How it works
 
-```mermaid
-sequenceDiagram
-    participant C as Codex conversation
-    participant S as Local supervisor
-    participant W as Worker
-    C->>S: Submit work with thread ID
-    S->>W: Start process and capture logs
-    alt Finishes within the wait window
-        W-->>S: Exit
-        S-->>C: Return result inline
-    else Continues in the background
-        S-->>C: Return task ID and log path
-        Note over C: End the turn or continue independent work
-        W-->>S: Exit
-        S->>S: Save result and pending event together
-        S-->>C: Deliver result to the original thread
-    end
-    C->>C: Verify outcome and advance the plan
-```
+![Fast jobs return in the current turn. Longer jobs run in the background, save the result, and wake the original Codex thread for review.](docs/images/task-flow.en.svg)
 
 The [supervisor](codex_async/supervisor.py) waits for process exit through the operating system. Local IPC handles startup, stdin, cancellation, and the handoff to background execution. The [SQLite store](codex_async/store.py) records results and pending events in one transaction. The [dispatcher](codex_async/wakeup.py) coordinates delivery per thread and combines nearby completions.
 

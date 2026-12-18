@@ -146,25 +146,7 @@ codex-async kill-batch BATCH_ID
 
 ## 工作原理
 
-```mermaid
-sequenceDiagram
-    participant C as Codex 原对话
-    participant S as 本地监督进程
-    participant W as 工作进程
-    C->>S: 提交任务和对话 ID
-    S->>W: 启动进程并记录日志
-    alt 在等待窗口内完成
-        W-->>S: 进程退出
-        S-->>C: 在当前回合返回结果
-    else 任务转入后台
-        S-->>C: 返回任务 ID 和日志路径
-        Note over C: 结束当前回合或继续独立工作
-        W-->>S: 进程退出
-        S->>S: 同时保存结果和待发事件
-        S-->>C: 将结果送回原对话
-    end
-    C->>C: 验收结果并推进计划
-```
+![短任务在当前回合返回。长任务转入后台运行，保存结果后唤醒原对话，由 Codex 检查结果并继续下一步。](docs/images/task-flow.zh.svg)
 
 [监督进程](codex_async/supervisor.py) 调用操作系统的等待接口，进程退出时才返回。本地进程间通信负责启动、标准输入、取消和后台交接。[SQLite 存储层](codex_async/store.py) 在同一个事务里记录结果和待发事件。[分发器](codex_async/wakeup.py) 按对话协调投递，把相近时间完成的任务合并汇报。
 

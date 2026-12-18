@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="396" viewBox="0 0 840 396" role="img" aria-labelledby="title desc" xml:lang="en">
+  <title id="title">How codex-async runs a job</title>
+  <desc id="desc">Fast jobs return in the same turn. For longer jobs, a supervisor waits for exit, saves the result and a pending event, and wakes the original thread to review the outcome.</desc>
+  <style>
+    svg {
+      --surface: #f7f9fe; --worker: #edf8f6; --card: #fff;
+      --line: #d4ddeb; --edge: #b2dcd4; --ink: #162741; --muted: #455873;
+      --indigo: #4953c6; --route: #6474cb; --teal: #097565; --flow: #208a78;
+      --wash: #e0f5ef;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --surface: #141c2b; --worker: #0d2528; --card: #172c32;
+        --line: #35445a; --edge: #2d5859; --ink: #eff6ff; --muted: #bdccde;
+        --indigo: #a8b1ff; --route: #929ff7; --teal: #65e3c1; --flow: #4dc9ac;
+        --wash: #19433f;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; text-anchor: middle; fill: var(--ink); }
+    .label { font-size: 18px; font-weight: 600; }
+    .heading { font-size: 21px; font-weight: 700; }
+    .note { font-size: 16px; fill: var(--muted); }
+    .icon, .wire { fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+    .wire { color: var(--flow); stroke-width: 2.6; }
+    .lane { fill: var(--teal); font-weight: 600; font-size: 17px; }
+    .step { fill: var(--card); stroke: var(--edge); stroke-width: 1.4; }
+    .front { fill: #4854c4; }
+    .front text { fill: white; }
+    .front .note { fill: #eef0ff; }
+    .small { display: none; }
+    @media (max-width: 600px) {
+      .full, .heading, .note, .lane, .front .icon { display: none; }
+      .label { font-size: 28px; }
+      .wire { stroke-width: 4; }
+      .small { display: inline; font-size: 30px; font-weight: 600; }
+      .small.route { font-size: 25px; fill: var(--teal); }
+    }
+  </style>
+
+  <rect x="1" y="1" width="838" height="394" rx="22" fill="var(--surface)"/>
+  <path d="M1 205H839V373Q839 395 817 395H23Q1 395 1 373Z" fill="var(--worker)"/>
+  <path d="M2 205H838" stroke="var(--edge)" stroke-dasharray="5 6"/>
+  <rect x="1" y="1" width="838" height="394" rx="22" stroke="var(--line)" fill="none" stroke-width="1.5"/>
+
+  <g class="icon" color="var(--indigo)" transform="translate(32 23)">
+    <path d="M4 1H20Q23 1 23 4V15Q23 18 20 18H10L4 23V18Q1 18 1 15V4Q1 1 4 1Z"/>
+    <path d="M7 8h10m-10 5h6"/>
+  </g>
+  <text x="67" y="42" class="label" style="text-anchor:start">Codex thread</text>
+  <text x="808" y="41" class="note" style="text-anchor:end">Default wait 3 s</text>
+  <text x="808" y="45" class="small" style="font-size:26px;text-anchor:end">Default wait 3 s</text>
+
+  <!-- The two routes start and finish in the same thread. -->
+  <g class="front">
+    <rect x="32" y="66" width="216" height="86" rx="15"/>
+    <g class="icon" color="white" transform="translate(52 96)">
+      <path d="M4 2L22 13 4 24Z"/>
+    </g>
+    <text x="161" y="103" class="heading">Submit job</text>
+    <text x="161" y="129" class="note">Include thread ID</text>
+
+    <rect x="592" y="66" width="216" height="86" rx="15"/>
+    <g class="icon" color="white" transform="translate(611 96)">
+      <circle cx="13" cy="13" r="12"/>
+      <path d="M7 13l4 4 8-9"/>
+    </g>
+    <text x="721" y="103" class="heading">Review result</text>
+    <text x="721" y="129" class="note">Continue the plan</text>
+    <text class="small" x="140" y="120">Submit job</text>
+    <text class="small" x="700" y="120">Review</text>
+  </g>
+
+  <path class="wire" style="color:var(--route)" d="M249 109H581m-9 -6 9 6-9 6"/>
+  <text x="420" y="95" class="label full" style="fill:var(--indigo)">Within the wait window</text>
+  <text x="420" y="137" class="note">Return in the same turn</text>
+  <text class="small" x="420" y="90" style="fill:var(--indigo)">Return directly</text>
+
+  <g class="wire">
+    <path d="M140 153V252m-6-9 6 9 6-9M700 261V161m-6 9 6-9 6 9"/>
+    <path d="M249 312H303m-9-6 9 6-9 6M529 312H583m-9-6 9 6-9 6"/>
+  </g>
+  <g fill="var(--surface)">
+    <rect x="42" y="186" width="196" height="38" rx="19" stroke="var(--edge)"/>
+    <rect x="602" y="186" width="196" height="38" rx="19" stroke="var(--edge)"/>
+  </g>
+  <text x="140" y="211" class="lane">Still running</text>
+  <text x="700" y="211" class="lane">Wake original thread</text>
+  <rect x="312" y="186" width="216" height="38" rx="19" fill="var(--wash)"/>
+  <path d="M352 199v12m6-12v12" stroke="var(--teal)" stroke-width="3.5" stroke-linecap="round"/>
+  <text x="436" y="211" class="lane">No polling in chat</text>
+  <text class="small route" x="140" y="214">Still running</text>
+  <text class="small route" x="432" y="214">No polling</text>
+  <text class="small route" x="700" y="214">Wake chat</text>
+
+  <!-- A detached job writes its result before dispatching the event. -->
+  <g class="step">
+    <rect x="32" y="261" width="216" height="108" rx="15"/>
+    <rect x="312" y="261" width="216" height="108" rx="15"/>
+    <rect x="592" y="261" width="216" height="108" rx="15"/>
+  </g>
+  <g class="icon" color="var(--teal)">
+    <g transform="translate(126 275)">
+      <rect width="28" height="22" rx="4"/>
+      <path d="M6 6l5 5-5 5m9 0h7"/>
+    </g>
+    <g transform="translate(420 274)">
+      <ellipse cy="5" rx="12" ry="5"/>
+      <path d="M-12 5v16c0 7 24 7 24 0V5m-24 8c0 7 24 7 24 0"/>
+    </g>
+    <path d="M687 285l26-11-9 26-5-11-12-4Zm12 4 14-15"/>
+  </g>
+  <text x="140" y="326" class="heading">Background job</text>
+  <text x="420" y="326" class="heading">Save result</text>
+  <text x="700" y="326" class="heading">Send notification</text>
+  <text x="140" y="352" class="note">Job ID and log path</text>
+  <text x="420" y="352" class="note">Exit code and event</text>
+  <text x="700" y="352" class="note">Duration and log tail</text>
+  <text class="small" x="140" y="345">Background</text>
+  <text class="small" x="420" y="345">Save result</text>
+  <text class="small" x="700" y="345">Notify</text>
+</svg>
