@@ -1,6 +1,6 @@
 # codex-async
 
-**简体中文** · [English](README.en.md) · [安装](#安装) · [快速上手](#快速上手) · [工作原理](#工作原理) · [常见问题](#常见问题)
+**简体中文** · [English](README.en.md) · [安装](#安装) · [快速上手](#快速上手) · [手动安装](#手动安装) · [工作原理](#工作原理) · [常见问题](#常见问题)
 
 [![CI](https://github.com/Solost475/codex-async/actions/workflows/ci.yml/badge.svg)](https://github.com/Solost475/codex-async/actions/workflows/ci.yml)
 
@@ -12,7 +12,40 @@
 
 ## 安装
 
-需要 Git、Python 3.10+ 和已登录的 Codex CLI。`codex-async` 只依赖 Python 标准库。自动唤醒需要 CLI 支持 `codex app-server proxy` 或 `codex queue --resume`。
+**推荐让 AI 安装。** 把下面这段话发给 Codex 或其他能在本机执行命令的编程助手。
+
+```text
+请帮我安装 https://github.com/Solost475/codex-async
+克隆仓库，用 install.py 为当前用户安装命令行工具和 Codex 技能。
+安装后运行 codex-async doctor，确认命令和技能可用，并检查自动唤醒服务是否就绪。
+```
+
+需要 Git、Python 3.10+ 和已登录的 Codex CLI。自动唤醒需要 CLI 支持 `codex app-server proxy` 或 `codex queue --resume`。也可以按平台[手动安装](#手动安装)。
+
+## 快速上手
+
+在任意项目的 Codex 对话里发送下面的请求。如果找不到 `$codex-async`，重启 Codex 加载新技能。
+
+```text
+用 $codex-async 在后台查询本机 Python 版本，设置 --wait-ms 0。
+启动后结束当前回合，等结果回来再告诉我 Python 版本和退出码。
+```
+
+启动信息中的 `reactive wakeup armed` 表示已启用自动唤醒。随后，原对话会收到 Python 版本号和退出码 `0`。你也可以让 Codex 直接执行等效命令，Windows 上将 `python3` 换成 `python`。
+
+```bash
+codex-async run --wait-ms 0 --name python-version -- python3 --version
+```
+
+在实际项目里，可以把任务和后续操作一起交给 Codex。
+
+> 用 $codex-async 在后台跑项目的单元测试。完成后汇总通过和失败的数量，如果有失败，先定位原因再给出修复建议。
+
+Codex 通常会为命令设置 `CODEX_THREAD_ID`。从外部终端启动时，在 `--` 前加上 `--thread THREAD_ID` 指定目标对话。未指定对话时，任务仍会运行，结果保存在本地。
+
+## 手动安装
+
+在运行 Codex 的环境中选择对应命令。安装脚本会配置命令行工具和 [Codex 技能](codex_async/skill_template/SKILL.md)，并自动运行 `codex-async doctor`。项目只依赖 Python 标准库。
 
 ### macOS 和 Linux（Ubuntu 等）
 
@@ -30,7 +63,7 @@ cd codex-async
 python install.py
 ```
 
-安装脚本会配置命令行工具和 [Codex 技能](codex_async/skill_template/SKILL.md)，并自动运行 `codex-async doctor`。如果终端找不到命令，请将启动脚本所在目录加入 `PATH`。macOS 和 Linux 使用 `~/.local/bin`，Windows 使用 `%USERPROFILE%\.local\bin`。
+如果终端找不到命令，请将启动脚本所在目录加入 `PATH`。macOS 和 Linux 使用 `~/.local/bin`，Windows 使用 `%USERPROFILE%\.local\bin`。
 
 <details>
 <summary>使用 uv 或 pip 安装</summary>
@@ -53,22 +86,6 @@ codex-async doctor
 ```
 
 </details>
-
-## 快速上手
-
-用 Codex 打开这个仓库，在对话里输入下面的请求。
-
-> 用 $codex-async 在后台运行单元测试。完成后汇总通过和失败的数量，并分析失败原因。
-
-也可以让 Codex 在终端执行以下命令。Windows 上可将 `python3` 换成 `python`。
-
-```bash
-codex-async run --wait-ms 0 --name tests -- python3 -m unittest discover -s tests
-```
-
-`--wait-ms 0` 让任务立即转入后台。启动信息中的 `reactive wakeup armed` 表示已启用自动唤醒。你可以继续聊天，测试结束后 Codex 会在原对话里汇总结果。
-
-Codex 通常会为命令设置 `CODEX_THREAD_ID`。从外部终端启动时，在 `--` 前加上 `--thread THREAD_ID` 指定目标对话。未指定对话时，任务仍会运行，结果保存在本地。
 
 ## 选择唤醒时机
 

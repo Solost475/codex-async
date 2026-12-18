@@ -1,6 +1,6 @@
 # codex-async
 
-[简体中文](README.md) · **English** · [Installation](#installation) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting)
+[简体中文](README.md) · **English** · [Installation](#installation) · [Quick start](#quick-start) · [Manual installation](#manual-installation) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting)
 
 [![CI](https://github.com/Solost475/codex-async/actions/workflows/ci.yml/badge.svg)](https://github.com/Solost475/codex-async/actions/workflows/ci.yml)
 
@@ -12,7 +12,40 @@
 
 ## Installation
 
-Requires Git, Python 3.10+, and a signed-in Codex CLI. `codex-async` uses only the Python standard library. Automatic wakeups require support for `codex app-server proxy` or `codex queue --resume`.
+**Ask your agent to install it (recommended).** Paste this into Codex or a coding assistant that can run commands on your machine.
+
+```text
+Install codex-async from https://github.com/Solost475/codex-async
+Clone the repo and run install.py to install the CLI and Codex skill for my account.
+Run codex-async doctor to verify both and check whether automatic wakeups are ready.
+```
+
+Requires Git, Python 3.10+, and a signed-in Codex CLI. Automatic wakeups require support for `codex app-server proxy` or `codex queue --resume`. You can also follow the [manual installation instructions](#manual-installation).
+
+## Quick start
+
+Send this prompt in a Codex chat in any project. If `$codex-async` is missing, restart Codex to load the new skill.
+
+```text
+Use $codex-async to check my Python version in the background with --wait-ms 0.
+End the turn after launch. When the result arrives, report the Python version and exit code.
+```
+
+Look for `reactive wakeup armed` in the launch output. The original conversation should then receive the Python version and exit code `0`. You can also ask Codex to run the equivalent command directly. On Windows, replace `python3` with `python`.
+
+```bash
+codex-async run --wait-ms 0 --name python-version -- python3 --version
+```
+
+For project work, include the follow-up action in your request.
+
+> Use $codex-async to run this project's unit tests in the background. Report how many passed and failed. If any failed, identify the cause and suggest a fix.
+
+Codex normally supplies `CODEX_THREAD_ID` to its shell. From an external terminal, add `--thread THREAD_ID` before `--` to target an existing conversation. With no target thread, the job still runs and records its result locally.
+
+## Manual installation
+
+Choose the commands for the environment where Codex runs. The installer sets up the CLI and [Codex skill](codex_async/skill_template/SKILL.md), then runs `codex-async doctor`. The project uses only the Python standard library.
 
 ### macOS and Linux (including Ubuntu)
 
@@ -30,7 +63,7 @@ cd codex-async
 python install.py
 ```
 
-The installer sets up the CLI and [Codex skill](codex_async/skill_template/SKILL.md), then runs `codex-async doctor`. If your shell cannot find the command, add the launcher directory to `PATH`. Use `~/.local/bin` on macOS and Linux or `%USERPROFILE%\.local\bin` on Windows.
+If your shell cannot find the command, add the launcher directory to `PATH`. Use `~/.local/bin` on macOS and Linux or `%USERPROFILE%\.local\bin` on Windows.
 
 <details>
 <summary>Install with uv or pip</summary>
@@ -53,22 +86,6 @@ codex-async doctor
 ```
 
 </details>
-
-## Quick start
-
-Open this repository in Codex and try this prompt.
-
-> Use $codex-async to run the unit tests in the background. When they finish, report how many passed and failed, and explain any failures.
-
-You can also ask Codex to run the following command in its shell. The examples use `python3`. On Windows, use `python`.
-
-```bash
-codex-async run --wait-ms 0 --name tests -- python3 -m unittest discover -s tests
-```
-
-`--wait-ms 0` starts the job in the background immediately. Look for `reactive wakeup armed` in the launch output. You can keep chatting while the tests run. Codex reports the results in the original conversation when they finish.
-
-Codex normally supplies `CODEX_THREAD_ID` to its shell. From an external terminal, add `--thread THREAD_ID` before `--` to target an existing conversation. With no target thread, the job still runs and records its result locally.
 
 ## Choose when Codex wakes up
 
