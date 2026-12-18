@@ -11,7 +11,6 @@ import signal
 import socket
 import subprocess
 import threading
-import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -32,15 +31,16 @@ def is_pid_alive(pid: Optional[int]) -> bool:
         return False
     if is_windows():
         kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             return False
         try:
             code = ctypes.c_ulong(0)
-            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            ok = kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
             return bool(ok and code.value == STILL_ACTIVE)
         finally:
-            kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
     else:
         try:
             os.kill(int(pid), 0)
@@ -170,6 +170,7 @@ def terminate_process_tree(
     grace_sec: float = 3.0,
     force: bool = False,
     job_obj: Optional[WindowsJobObject] = None,
+    exited: Optional[threading.Event] = None,
 ) -> bool:
     """Gracefully then forcefully terminate a process and all its descendants."""
     if not pid and not pgid and not job_obj:
@@ -181,9 +182,7 @@ def terminate_process_tree(
                 os.kill(int(pid), signal.CTRL_BREAK_EVENT)
             except Exception:
                 pass
-            deadline = time.monotonic() + max(0.0, grace_sec)
-            while time.monotonic() < deadline and is_pid_alive(pid):
-                time.sleep(0.1)
+            (exited or threading.Event()).wait(max(0.0, grace_sec))
 
         if job_obj is not None:
             job_obj.terminate(1)
@@ -215,11 +214,8 @@ def terminate_process_tree(
                     os.kill(int(pid), signal.SIGTERM)
                 except OSError:
                     pass
-        deadline = time.monotonic() + max(0.0, grace_sec)
-        while time.monotonic() < deadline:
-            if pid and not is_pid_alive(pid):
-                return True
-            time.sleep(0.1)
+        # The supervisor reaps the leader. Remaining workers may still need SIGKILL.
+        (exited or threading.Event()).wait(max(0.0, grace_sec))
 
     try:
         os.killpg(int(target_pgid), signal.SIGKILL)
@@ -231,8 +227,15 @@ def terminate_process_tree(
                 os.kill(int(pid), signal.SIGKILL)
             except OSError:
                 pass
-    time.sleep(0.05)
     return not is_pid_alive(pid) if pid else True
+
+
+def channel_path(task_dir: Path, name: str) -> Path:
+    path = task_dir / f"{name}.sock"
+    # macOS limits sun_path to 104 bytes, including the terminator.
+    if is_windows() or len(os.fsencode(path)) >= 104:
+        return task_dir / f"{name}.json"
+    return path
 
 
 class ControlServer:
@@ -242,6 +245,7 @@ class ControlServer:
         self,
         task_dir: Path,
         handler: Callable[[dict[str, Any]], dict[str, Any]],
+        name: str = "control",
     ) -> None:
         self.task_dir = Path(task_dir)
         self.handler = handler
@@ -249,25 +253,19 @@ class ControlServer:
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._token = secrets.token_hex(24)
-        self.control_path: Path = (
-            self.task_dir / "control.json"
-            if is_windows()
-            else self.task_dir / "control.sock"
-        )
+        self.control_path = channel_path(self.task_dir, name)
 
     def start(self) -> Path:
         self.task_dir.mkdir(parents=True, exist_ok=True)
-        if is_windows():
+        if self.control_path.suffix == ".json":
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.bind(("127.0.0.1", 0))
             sock.listen(8)
-            sock.settimeout(0.5)
             port = sock.getsockname()[1]
             self._sock = sock
-            self.control_path.write_text(
-                json.dumps({"host": "127.0.0.1", "port": port, "token": self._token}),
-                encoding="utf-8",
-            )
+            descriptor = os.open(self.control_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as target:
+                json.dump({"host": "127.0.0.1", "port": port, "token": self._token}, target)
         else:
             if self.control_path.exists():
                 try:
@@ -278,7 +276,6 @@ class ControlServer:
             sock.bind(str(self.control_path))
             os.chmod(self.control_path, 0o600)
             sock.listen(8)
-            sock.settimeout(0.5)
             self._sock = sock
 
         self._thread = threading.Thread(target=self._serve_loop, daemon=True)
@@ -286,12 +283,11 @@ class ControlServer:
         return self.control_path
 
     def _serve_loop(self) -> None:
-        assert self._sock is not None
+        listener = self._sock
+        assert listener is not None
         while not self._stop.is_set():
             try:
-                conn, _ = self._sock.accept()
-            except socket.timeout:
-                continue
+                conn, _ = listener.accept()
             except OSError:
                 break
             try:
@@ -306,7 +302,7 @@ class ControlServer:
                         break
                 line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace")
                 req = json.loads(line) if line else {}
-                if is_windows() and req.get("token") != self._token:
+                if self.control_path.suffix == ".json" and req.get("token") != self._token:
                     resp = {"ok": False, "error": "unauthorized"}
                 else:
                     resp = self.handler(req)
@@ -325,6 +321,10 @@ class ControlServer:
     def stop(self) -> None:
         self._stop.set()
         if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 self._sock.close()
             except Exception:
@@ -349,7 +349,7 @@ def send_control_request(
     req = dict(payload)
     sock: Optional[socket.socket] = None
     try:
-        if is_windows():
+        if path.suffix == ".json":
             info = json.loads(path.read_text(encoding="utf-8"))
             req["token"] = info["token"]
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

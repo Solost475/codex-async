@@ -6,19 +6,20 @@ import argparse
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from .paths import get_db_path, get_state_dir, is_windows
+from .paths import get_db_path, is_windows
 from .proc import (
     CREATE_NEW_PROCESS_GROUP,
     CREATE_NO_WINDOW,
     ControlServer,
     WindowsJobObject,
+    channel_path,
     decode_input_bytes,
+    send_control_request,
     terminate_process_tree,
 )
 from .store import TaskStore
@@ -39,7 +40,8 @@ def _write_marker(log_f: Any, lock: threading.Lock, text: str) -> None:
 def _stream_pipe(src: Any, dst: Any, lock: threading.Lock) -> None:
     try:
         while True:
-            chunk = src.read(4096)
+            # Make short progress lines visible to reminders before the pipe fills.
+            chunk = src.read1(4096)
             if not chunk:
                 break
             with lock:
@@ -79,6 +81,23 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
     proc: Optional[subprocess.Popen[bytes]] = None
     child_pgid: Optional[int] = None
     control_server: Optional[ControlServer] = None
+    handoff = channel_path(task_dir, "handoff")
+    timers: list[threading.Timer] = []
+    exited = threading.Event()
+    recorded = threading.Event()
+
+    def remind(job: dict[str, Any], batch: bool) -> None:
+        job_id = job["batch_id"] if batch else job["task_id"]
+        if store.enqueue_timeout(job_id, batch=batch):
+            flush_thread_wakeups(
+                store, state_dir, thread_id=job["thread_id"],
+                codex_home=job["codex_home"], codex_bin=job["codex_bin"], debounce_sec=0.2,
+            )
+
+    def schedule(job: dict[str, Any], delay: float, *, batch: bool) -> None:
+        timer = threading.Timer(max(0, delay), remind, args=(job, batch))
+        timers.append(timer)
+        timer.start()
 
     def handle_control(req: dict[str, Any]) -> dict[str, Any]:
         action = req.get("action")
@@ -122,8 +141,9 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
                     grace_sec=grace,
                     force=force,
                     job_obj=job_obj,
+                    exited=exited,
                 )
-            return {"ok": True}
+            return {"ok": recorded.wait(2.0)}
         return {"ok": False, "error": f"unknown action: {action}"}
 
     exit_code: Optional[int] = None
@@ -189,183 +209,60 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
             )
             reader.start()
 
-            # Poll loop: handles notify_timeout_sec (task & batch) + cancel_requested
-            start_mono = time.monotonic()
-            task_timeout_sec = task.get("notify_timeout_sec")
-            batch_id = task.get("batch_id")
-            batch_info = store.get_batch(batch_id) if batch_id else None
-            batch_timeout_sec = batch_info.get("notify_timeout_sec") if batch_info else None
-            batch_created = float(batch_info["created_at"]) if batch_info else time.time()
+            reply = send_control_request(handoff, {"action": "started"})
+            current = store.get_task(task_id)
+            if current and current["cancel_requested"]:
+                # Cancellation can race the initial registration of the control socket.
+                terminate_process_tree(proc.pid, pgid=child_pgid, force=True, job_obj=job_obj)
+            else:
+                batch = store.get_batch(task["batch_id"]) if task["batch_id"] else None
+                timeout = task["notify_timeout_sec"]
+                reminders = task["wakeup_enabled"] or (batch and batch["wake_mode"] == "all")
+                if reminders and not task["is_daemon"] and timeout and timeout > 0:
+                    # The alert window begins after the synchronous command budget.
+                    remaining = max(0.0, reply.get("deadline", 0) - time.monotonic())
+                    schedule(task, remaining + timeout, batch=False)
+                if batch and batch["wake_mode"] != "none" and (batch["notify_timeout_sec"] or 0) > 0:
+                    schedule(batch, batch["created_at"] + batch["notify_timeout_sec"] - time.time(), batch=True)
 
-            while True:
-                rc = proc.poll()
-                if rc is not None:
-                    exit_code = int(rc)
-                    break
-
-                # Check if external `kill` requested cancellation
-                cur_task = store.get_task(task_id)
-                if cur_task and cur_task["cancel_requested"]:
-                    _write_marker(log_f, log_lock, "cancel requested; terminating process tree")
-                    terminate_process_tree(
-                        proc.pid, pgid=child_pgid, grace_sec=2.0, force=False, job_obj=job_obj
-                    )
-                    try:
-                        exit_code = int(proc.wait(timeout=5))
-                    except subprocess.TimeoutExpired:
-                        terminate_process_tree(
-                            proc.pid, pgid=child_pgid, grace_sec=0.0, force=True, job_obj=job_obj
-                        )
-                        exit_code = -9
-                    break
-
-                # Check per-task still-running timeout reminder
-                if (
-                    task_timeout_sec
-                    and int(task_timeout_sec) > 0
-                    and (time.monotonic() - start_mono) >= float(task_timeout_sec)
-                    and cur_task
-                    and not cur_task["timeout_notified"]
-                    and not cur_task["is_daemon"]
-                    and not cur_task["sync_active"]
-                    and cur_task["thread_id"]
-                ):
-                    if store.mark_timeout_notified(task_id):
-                        _write_marker(
-                            log_f,
-                            log_lock,
-                            f"notify_timeout_sec ({task_timeout_sec}s) reached; sending still-running reminder",
-                        )
-                        ev_id = store.enqueue_wakeup_event(
-                            thread_id=cur_task["thread_id"],
-                            codex_home=cur_task.get("codex_home"),
-                            codex_bin=cur_task.get("codex_bin"),
-                            event_type="task_timeout",
-                            task_id=task_id,
-                        )
-                        if ev_id is not None:
-                            threading.Thread(
-                                target=flush_thread_wakeups,
-                                kwargs={
-                                    "store": store,
-                                    "state_dir": state_dir,
-                                    "thread_id": cur_task["thread_id"],
-                                    "codex_home": cur_task.get("codex_home"),
-                                    "codex_bin": cur_task.get("codex_bin"),
-                                    "debounce_sec": 0.2,
-                                },
-                                daemon=True,
-                            ).start()
-
-                # Check batch-level still-running timeout reminder
-                if (
-                    batch_id
-                    and batch_timeout_sec
-                    and int(batch_timeout_sec) > 0
-                    and (time.time() - batch_created) >= float(batch_timeout_sec)
-                ):
-                    b_cur = store.get_batch(batch_id)
-                    if (
-                        b_cur
-                        and b_cur["status"] == "running"
-                        and not b_cur["timeout_notified"]
-                        and not b_cur["cancel_requested"]
-                        and b_cur.get("thread_id")
-                    ):
-                        if store.mark_batch_timeout_notified(batch_id):
-                            ev_id = store.enqueue_wakeup_event(
-                                thread_id=b_cur["thread_id"],
-                                codex_home=b_cur.get("codex_home"),
-                                codex_bin=b_cur.get("codex_bin"),
-                                event_type="batch_timeout",
-                                batch_id=batch_id,
-                            )
-                            if ev_id is not None:
-                                threading.Thread(
-                                    target=flush_thread_wakeups,
-                                    kwargs={
-                                        "store": store,
-                                        "state_dir": state_dir,
-                                        "thread_id": b_cur["thread_id"],
-                                        "codex_home": b_cur.get("codex_home"),
-                                        "codex_bin": b_cur.get("codex_bin"),
-                                        "debounce_sec": 0.2,
-                                    },
-                                    daemon=True,
-                                ).start()
-
-                time.sleep(0.08)
-
+            # A blocking OS wait leaves stdin, cancellation, and one-shot timers independent.
+            exit_code = proc.wait()
+            exited.set()
+            for timer in timers:
+                timer.cancel()
             reader.join(timeout=5.0)
         except Exception as exc:
+            if proc is not None and proc.poll() is None:
+                terminate_process_tree(proc.pid, pgid=child_pgid, force=True, job_obj=job_obj)
+                proc.wait()
             error_message = f"{type(exc).__name__}: {exc}"
             exit_code = -1
             _write_marker(log_f, log_lock, f"supervisor error: {error_message}")
         finally:
-            if control_server is not None:
-                control_server.stop()
-            if job_obj is not None:
-                job_obj.close()
+            for timer in timers:
+                timer.cancel()
+            exited.set()
 
     # Record completion atomically and detect if parent batch just finished
     finished_task, ready_batch = store.record_task_finish(
         task_id, exit_code=exit_code, error_message=error_message
     )
 
-    # Race-free sync handoff: if CLI `run --wait-ms` is still waiting synchronously,
-    # give it a short window to claim `consumed_by='sync'` before firing async wakeup.
+    recorded.set()
+    if control_server is not None:
+        control_server.stop()
+    if job_obj is not None:
+        job_obj.close()
     if finished_task["sync_active"]:
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
-            cur = store.get_task(task_id)
-            if not cur or not cur["sync_active"] or cur["consumed_by"] is not None:
-                finished_task = cur or finished_task
-                break
-            time.sleep(0.03)
-
-    # 1. Batch-aggregated wakeup (for wake_mode == 'all')
-    if ready_batch and ready_batch.get("thread_id"):
-        ev_id = store.enqueue_wakeup_event(
-            thread_id=ready_batch["thread_id"],
-            codex_home=ready_batch.get("codex_home"),
-            codex_bin=ready_batch.get("codex_bin"),
-            event_type="batch_done",
-            batch_id=ready_batch["batch_id"],
+        send_control_request(handoff, {"action": "finished"})
+        if not store.release_unclaimed(task_id):
+            return 0
+    if ready_batch or finished_task["wakeup_status"] == "queued":
+        owner = ready_batch or finished_task
+        flush_thread_wakeups(
+            store, state_dir, thread_id=owner["thread_id"],
+            codex_home=owner["codex_home"], codex_bin=owner["codex_bin"],
         )
-        if ev_id is not None:
-            flush_thread_wakeups(
-                store,
-                state_dir,
-                thread_id=ready_batch["thread_id"],
-                codex_home=ready_batch.get("codex_home"),
-                codex_bin=ready_batch.get("codex_bin"),
-            )
-        return 0
-
-    # 2. Single-task reactive wakeup (with anti-ghost, anti-daemon, anti-dup guards inside store)
-    if (
-        finished_task.get("thread_id")
-        and not finished_task["is_daemon"]
-        and not finished_task["cancel_requested"]
-        and finished_task["consumed_by"] is None
-        and finished_task["wakeup_status"] == "pending"
-    ):
-        ev_id = store.enqueue_wakeup_event(
-            thread_id=finished_task["thread_id"],
-            codex_home=finished_task.get("codex_home"),
-            codex_bin=finished_task.get("codex_bin"),
-            event_type="task_exit",
-            task_id=task_id,
-        )
-        if ev_id is not None:
-            flush_thread_wakeups(
-                store,
-                state_dir,
-                thread_id=finished_task["thread_id"],
-                codex_home=finished_task.get("codex_home"),
-                codex_bin=finished_task.get("codex_bin"),
-            )
-
     return 0
 
 

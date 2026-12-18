@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-async"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency Antigravity-style async task/subagent supervisor and event-driven reactive wakeup for OpenAI Codex (Linux, macOS, WSL, Windows)."
 readme = "README.md"
 license = { text = "MIT" }

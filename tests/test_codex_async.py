@@ -131,6 +131,7 @@ class CodexAsyncTestCase(unittest.TestCase):
         env["CODEX_HOME"] = str(self.codex_home)
         env["CODEX_ASYNC_HOME"] = str(self.state_dir)
         env["CODEX_THREAD_ID"] = thread_id
+        env["CODEX_ASYNC_TRANSPORT"] = "queue"  # The fake Codex process implements the CLI queue.
         env["CODEX_ASYNC_DEBOUNCE_SEC"] = str(debounce_sec)
         env["CODEX_ASYNC_MAX_DEBOUNCE_SEC"] = str(max(debounce_sec * 2.5, 0.5))
         env["FAKE_CODEX_LOG"] = str(self.fake_log)
@@ -265,6 +266,7 @@ class CodexAsyncTestCase(unittest.TestCase):
         self.assertEqual(len(wakeups), 2)
         w2 = wakeups[1]
         self.assertEqual(w2["thread"], "thread-fail")
+        self.assertIn(data2["task_id"], w2["message"])
         self.assertIn("status: failed | exit_code: 42", w2["message"])
         self.assertIn("BOOM_ERR", w2["message"])
 
@@ -460,6 +462,7 @@ class CodexAsyncTestCase(unittest.TestCase):
         wakeups = self.wait_for_wakeups(2, timeout=12.0)
         self.assertEqual(len(wakeups), 2, f"Expected reminder + exit wakeup, got {wakeups}")
         self.assertIn("[codex-async reminder]", wakeups[0]["message"])
+        self.assertIn("working...", wakeups[0]["message"])
         self.assertIn(task_id, wakeups[0]["message"])
         self.assertIn("[codex-async wakeup]", wakeups[1]["message"])
         self.assertIn("all-done", wakeups[1]["message"])
@@ -547,6 +550,12 @@ class CodexAsyncTestCase(unittest.TestCase):
         bmsg = wakeups[1]["message"]
         self.assertIn(batch_id, bmsg)
         self.assertIn("3/3 succeeded", bmsg)
+        self.assertIn("3/3 steps", bmsg)
+        self.assertIn("- [x] Worker A", bmsg)
+        snapshot = self.run_cli("steps", batch_id, "--json", check=True)
+        progress = json.loads(snapshot.stdout)
+        self.assertEqual(progress["completed"], 3)
+        self.assertEqual([s["title"] for s in progress["steps"]], ["Worker A", "Worker B", "Unit Check"])
         self.assertIn("Worker A", bmsg)
         self.assertIn("Worker B", bmsg)
         self.assertIn("CMD_BATCH_OK", bmsg)
@@ -574,6 +583,54 @@ class CodexAsyncTestCase(unittest.TestCase):
         self.assertEqual(len(kdata["killed"]), 2)
         time.sleep(0.7)
         self.assertEqual(self.read_wakeups(), [], "Cancelled batch must NOT wake thread")
+
+    def test_conversation_handoff_resume_and_step_history(self) -> None:
+        steps = [{"title": "Prepare", "status": "in_progress"}, {"title": "Check", "status": "pending"}]
+        initial = self.run_cli("update-steps", "--new", "--json", stdin_text=json.dumps(steps), check=True)
+        first = json.loads(initial.stdout)
+        run = self.run_cli(
+            "run", "--json", "--wait-ms", "400", "--name", "prepare", "--",
+            sys.executable, "-c", "print(input())", check=True,
+        )
+        task = json.loads(run.stdout)
+        self.assertEqual(task["plan"]["state"], "waiting_for_tasks")
+        self.assertIn(task["task_id"], task["plan"]["active_tasks"])
+        self.run_cli("send-input", task["task_id"], "--text", "READY", "--newline", check=True)
+        self.assertEqual(self.wait_for_task_terminal(task["task_id"])["exit_code"], 0)
+        progress = json.loads(self.run_cli("steps", "--json", check=True).stdout)
+        self.assertEqual(progress["state"], "ready_for_review")
+        wakeups = self.wait_for_wakeups(1)
+        self.assertEqual(len(wakeups), 1)
+        self.assertIn(first["plan_id"], wakeups[0]["message"])
+        self.assertIn("0/2 steps", wakeups[0]["message"])
+        self.assertIn("READY", wakeups[0]["message"])
+
+        # Only the resuming agent can accept the result and advance the plan.
+        steps[0]["status"] = "done"
+        steps[1]["status"] = "in_progress"
+        self.run_cli("update-steps", "--after", str(first["revision"]), stdin_text=json.dumps(steps), check=True)
+        second = self.run_cli("run", "--json", "--", sys.executable, "-c", "print('OK')", check=True)
+        self.assertEqual(json.loads(second.stdout)["mode"], "sync")
+        steps[1]["status"] = "done"
+        self.run_cli("update-steps", stdin_text=json.dumps(steps), check=True)
+        final = json.loads(self.run_cli("steps", "--history", "--json", check=True).stdout)
+        self.assertEqual((final["state"], final["completed"]), ("fully_idle", 2))
+        self.assertEqual([t["consumed_by"] for t in final["tasks"]], ["wakeup", "sync"])
+        self.assertEqual(len(final["snapshots"]), 3)
+        self.assertEqual(len(self.read_wakeups()), 1)
+
+    def test_disabled_reminders_and_invalid_batch_leave_no_pending_work(self) -> None:
+        result = self.run_cli(
+            "run", "--no-wake", "--json", "--wait-ms", "0", "--notify-timeout", "1",
+            "--", sys.executable, "-c", "import time; time.sleep(1.6)", check=True,
+        )
+        task = self.wait_for_task_terminal(json.loads(result.stdout)["task_id"])
+        self.assertFalse(task["timeout_notified"])
+        bad = self.run_cli("batch", "--spec", "-", stdin_text=json.dumps([{"shell": "echo test"}, {}]))
+        self.assertNotEqual(bad.returncode, 0)
+        store = TaskStore(get_db_path(self.state_dir))
+        self.assertEqual(store.list_tasks(include_finished=False), [])
+        self.assertEqual(self.read_wakeups(), [])
 
     def test_12_wsl_interop_filter_and_bounded_reader(self) -> None:
         self.assertTrue(_is_windows_interop_path("/mnt/c/Users/foo/AppData/Roaming/npm/codex"))

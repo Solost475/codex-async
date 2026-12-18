@@ -6,7 +6,7 @@ import json
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -69,6 +69,22 @@ CREATE INDEX IF NOT EXISTS idx_tasks_batch ON tasks(batch_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_thread ON tasks(thread_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
 
+CREATE TABLE IF NOT EXISTS plan_snapshots (
+    revision INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    steps_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plan_thread ON plan_snapshots(thread_id, revision);
+CREATE INDEX IF NOT EXISTS idx_plan_history ON plan_snapshots(plan_id, revision);
+
+CREATE TABLE IF NOT EXISTS plan_members (
+    job_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL REFERENCES plan_snapshots(revision)
+);
+CREATE INDEX IF NOT EXISTS idx_plan_member_revision ON plan_members(revision);
+
 CREATE TABLE IF NOT EXISTS wakeup_events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
     thread_id TEXT NOT NULL,
@@ -121,14 +137,14 @@ class TaskStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             conn.executescript(SCHEMA_SQL)
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             yield conn
             conn.execute("COMMIT")
         except Exception:
@@ -147,6 +163,21 @@ class TaskStore:
         return dict(row)
 
     # ---------- Batch operations ----------
+
+    @staticmethod
+    def _bind_plan(conn: sqlite3.Connection, thread_id: Optional[str], job_id: str) -> None:
+        # Bind at submission, so retries share a step and late exits retain their original plan.
+        if not thread_id:
+            return
+        current = conn.execute(
+            "SELECT revision, steps_json FROM plan_snapshots WHERE thread_id=? "
+            "ORDER BY revision DESC LIMIT 1", (thread_id,)
+        ).fetchone()
+        if current and any(s["status"] == "in_progress" for s in json.loads(current["steps_json"])):
+            conn.execute(
+                "INSERT INTO plan_members(job_id, revision) VALUES (?, ?)",
+                (job_id, current["revision"]),
+            )
 
     def create_batch(
         self,
@@ -184,20 +215,21 @@ class TaskStore:
                     now,
                 ),
             )
+            self._bind_plan(conn, thread_id, batch_id)
             row = conn.execute(
                 "SELECT * FROM batches WHERE batch_id = ?", (batch_id,)
             ).fetchone()
             return dict(row)
 
     def get_batch(self, batch_id: str) -> Optional[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM batches WHERE batch_id = ?", (batch_id,)
             ).fetchone()
             return self._row_to_dict(row)
 
     def list_batch_tasks(self, batch_id: str) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM tasks WHERE batch_id = ? ORDER BY created_at ASC",
                 (batch_id,),
@@ -305,13 +337,15 @@ class TaskStore:
                     now,
                 ),
             )
+            if not batch_id and not is_daemon:
+                self._bind_plan(conn, thread_id, task_id)
             row = conn.execute(
                 "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
             return dict(row)
 
     def get_task(self, task_id: str) -> Optional[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
@@ -343,7 +377,7 @@ class TaskStore:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM tasks {where} ORDER BY created_at DESC LIMIT ?"
         params.append(limit)
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
 
@@ -415,7 +449,7 @@ class TaskStore:
                 (task_id,),
             )
             conn.execute(
-                "UPDATE wakeup_events SET status = 'dropped' WHERE task_id = ? AND status = 'pending'",
+                "UPDATE wakeup_events SET status = 'dropped' WHERE task_id = ? AND status IN ('held', 'pending')",
                 (task_id,),
             )
             row = conn.execute(
@@ -447,7 +481,7 @@ class TaskStore:
                 """
                 UPDATE wakeup_events
                 SET status = 'dropped'
-                WHERE task_id = ? AND status = 'pending'
+                WHERE task_id = ? AND status IN ('held', 'pending')
                 """,
                 (task_id,),
             )
@@ -455,25 +489,6 @@ class TaskStore:
                 "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
             return dict(row)
-
-    def mark_killed_final(self, task_id: str) -> None:
-        now = time.time()
-        with self.transaction() as conn:
-            conn.execute(
-                """
-                UPDATE tasks
-                SET status = 'killed',
-                    cancel_requested = 1,
-                    sync_active = 0,
-                    finished_at = COALESCE(finished_at, ?),
-                    wakeup_status = CASE
-                        WHEN wakeup_status IN ('pending', 'queued') THEN 'suppressed_killed'
-                        ELSE wakeup_status
-                    END
-                WHERE task_id = ?
-                """,
-                (now, task_id),
-            )
 
     def mark_manual_consumed(self, task_id: str) -> Optional[dict[str, Any]]:
         """If task already exited and wakeup hasn't fired yet, mark consumed to avoid redundant wakeup."""
@@ -500,7 +515,7 @@ class TaskStore:
                     """
                     UPDATE wakeup_events
                     SET status = 'dropped'
-                    WHERE task_id = ? AND status = 'pending'
+                    WHERE task_id = ? AND status IN ('held', 'pending')
                     """,
                     (task_id,),
                 )
@@ -509,26 +524,13 @@ class TaskStore:
                 ).fetchone()
             return dict(row)
 
-    def mark_orphaned(self, task_id: str, reason: str = "supervisor process exited unexpectedly") -> None:
-        now = time.time()
-        with self.transaction() as conn:
-            conn.execute(
-                """
-                UPDATE tasks
-                SET status = 'orphaned',
-                    error_message = COALESCE(error_message, ?),
-                    finished_at = COALESCE(finished_at, ?)
-                WHERE task_id = ? AND status IN ('starting', 'running')
-                """,
-                (reason, now, task_id),
-            )
-
     def record_task_finish(
         self,
         task_id: str,
         *,
         exit_code: Optional[int],
         error_message: Optional[str] = None,
+        orphaned: bool = False,
     ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
         """Atomically record task completion and check whether its parent batch just completed.
         Returns (task_dict, ready_batch_dict_or_None)."""
@@ -541,6 +543,8 @@ class TaskStore:
             if not row:
                 raise KeyError(f"Unknown task_id: {task_id}")
 
+            if row["status"] in TERMINAL_TASK_STATUSES:
+                return dict(row), None
             cancel_req = bool(row["cancel_requested"])
             if cancel_req:
                 new_status = "killed"
@@ -553,7 +557,7 @@ class TaskStore:
                 new_status = "completed"
                 new_wakeup = row["wakeup_status"]
             else:
-                new_status = "failed"
+                new_status = "orphaned" if orphaned else "failed"
                 new_wakeup = row["wakeup_status"]
 
             batch_id = row["batch_id"]
@@ -578,6 +582,11 @@ class TaskStore:
                 (new_status, exit_code, error_message, now, new_wakeup, task_id),
             )
 
+            # A crash after commit must leave both the result and its delivery intent.
+            # A sync caller has first refusal until it acknowledges the result over IPC.
+            if row["thread_id"] and new_wakeup == "pending":
+                self._add_event(conn, row, "task_exit", held=bool(row["sync_active"]))
+                conn.execute("UPDATE tasks SET wakeup_status='queued' WHERE task_id=?", (task_id,))
             updated_task = dict(
                 conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             )
@@ -624,191 +633,173 @@ class TaskStore:
                         )
                         if (
                             b_after["wake_mode"] == "all"
+                            and b_status != "killed"
                             and not b_after["cancel_requested"]
                             and b_after["wakeup_status"] == "pending"
                             and b_after["thread_id"]
                         ):
+                            self._add_event(conn, b_after, "batch_done")
+                            conn.execute("UPDATE batches SET wakeup_status='queued' WHERE batch_id=?", (batch_id,))
                             ready_batch = b_after
 
         return updated_task, ready_batch
 
-    def mark_timeout_notified(self, task_id: str) -> bool:
+    @staticmethod
+    def _add_event(
+        conn: sqlite3.Connection, row: sqlite3.Row | dict[str, Any], kind: str, *, held: bool = False,
+    ) -> None:
+        batch = kind.startswith("batch_")
+        conn.execute(
+            """
+            INSERT INTO wakeup_events
+                (thread_id, codex_home, codex_bin, task_id, batch_id, event_type, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (row["thread_id"], row["codex_home"], row["codex_bin"],
+             None if batch else row["task_id"], row["batch_id"] if batch else None,
+             kind, "held" if held else "pending", time.time()),
+        )
+
+    def release_unclaimed(self, task_id: str) -> bool:
+        """The foreground caller went away without accepting its sync result."""
         with self.transaction() as conn:
-            cur = conn.execute(
-                """
-                UPDATE tasks
-                SET timeout_notified = 1
-                WHERE task_id = ? AND status = 'running' AND cancel_requested = 0 AND is_daemon = 0 AND timeout_notified = 0
-                """,
+            conn.execute("UPDATE tasks SET sync_active=0 WHERE task_id=?", (task_id,))
+            return conn.execute(
+                "UPDATE wakeup_events SET status='pending' WHERE task_id=? AND status='held'",
                 (task_id,),
-            )
-            return cur.rowcount == 1
+            ).rowcount == 1
 
-    def mark_batch_timeout_notified(self, batch_id: str) -> bool:
+    def enqueue_timeout(self, job_id: str, *, batch: bool) -> bool:
+        # Each batch member can fire its own timer. Exactly one wins this transition.
         with self.transaction() as conn:
-            cur = conn.execute(
-                """
-                UPDATE batches
-                SET timeout_notified = 1
-                WHERE batch_id = ? AND status = 'running' AND cancel_requested = 0 AND timeout_notified = 0
-                """,
-                (batch_id,),
-            )
-            return cur.rowcount == 1
-
-    # ---------- Wakeup event queue ----------
-
-    def enqueue_wakeup_event(
-        self,
-        *,
-        thread_id: str,
-        codex_home: Optional[str],
-        codex_bin: Optional[str],
-        event_type: str,
-        task_id: Optional[str] = None,
-        batch_id: Optional[str] = None,
-        payload: Optional[dict[str, Any]] = None,
-    ) -> Optional[int]:
-        now = time.time()
-        with self.transaction() as conn:
-            if task_id and event_type == "task_exit":
-                row = conn.execute(
-                    "SELECT cancel_requested, is_daemon, consumed_by, wakeup_status FROM tasks WHERE task_id = ?",
-                    (task_id,),
-                ).fetchone()
-                if (
-                    not row
-                    or row["cancel_requested"]
-                    or row["is_daemon"]
-                    or row["consumed_by"] is not None
-                    or row["wakeup_status"] != "pending"
-                ):
-                    return None
-                conn.execute(
-                    "UPDATE tasks SET wakeup_status = 'queued' WHERE task_id = ?",
-                    (task_id,),
+            if batch:
+                changed = conn.execute(
+                    "UPDATE batches SET timeout_notified=1 WHERE batch_id=? AND status='running' "
+                    "AND wake_mode!='none' AND thread_id IS NOT NULL AND cancel_requested=0 AND timeout_notified=0",
+                    (job_id,),
                 )
-            elif batch_id and event_type == "batch_done":
-                brow = conn.execute(
-                    "SELECT cancel_requested, wakeup_status FROM batches WHERE batch_id = ?",
-                    (batch_id,),
-                ).fetchone()
-                if not brow or brow["cancel_requested"] or brow["wakeup_status"] != "pending":
-                    return None
-                conn.execute(
-                    "UPDATE batches SET wakeup_status = 'queued' WHERE batch_id = ?",
-                    (batch_id,),
+            else:
+                changed = conn.execute(
+                    "UPDATE tasks SET timeout_notified=1 WHERE task_id=? AND status='running' "
+                    "AND (wakeup_enabled=1 OR batch_id IN (SELECT batch_id FROM batches WHERE wake_mode='all')) "
+                    "AND is_daemon=0 AND thread_id IS NOT NULL "
+                    "AND cancel_requested=0 AND timeout_notified=0",
+                    (job_id,),
                 )
+            if not changed.rowcount:
+                return False
+            query = "SELECT * FROM batches WHERE batch_id=?" if batch else "SELECT * FROM tasks WHERE task_id=?"
+            self._add_event(conn, conn.execute(query, (job_id,)).fetchone(),
+                            "batch_timeout" if batch else "task_timeout")
+            return True
 
-            cur = conn.execute(
-                """
-                INSERT INTO wakeup_events (
-                    thread_id, codex_home, codex_bin, task_id, batch_id,
-                    event_type, payload_json, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-                """,
-                (
-                    thread_id,
-                    codex_home,
-                    codex_bin,
-                    task_id,
-                    batch_id,
-                    event_type,
-                    json.dumps(payload or {}, ensure_ascii=False),
-                    now,
-                ),
-            )
-            return int(cur.lastrowid)
-
-    def claim_pending_wakeups(self, thread_id: str) -> list[dict[str, Any]]:
-        """Atomically claim all still-valid pending wakeup events for a thread."""
+    def claim_pending_wakeups(self, thread_id: str, owner_token: str) -> list[dict[str, Any]]:
+        """Claim a valid group or hand the thread lease back atomically."""
         with self.transaction() as conn:
+            if not conn.execute(
+                "UPDATE wakeup_leases SET expires_at=? WHERE thread_id=? AND owner_token=?",
+                (time.time() + 150, thread_id, owner_token),
+            ).rowcount:
+                return []
             rows = conn.execute(
                 """
-                SELECT * FROM wakeup_events
-                WHERE thread_id = ? AND status = 'pending'
-                ORDER BY created_at ASC, event_id ASC
+                SELECT e.*, t.status AS task_status, b.status AS batch_status,
+                       t.consumed_by, t.is_daemon, t.cancel_requested AS task_cancelled,
+                       b.cancel_requested AS batch_cancelled
+                FROM wakeup_events e
+                LEFT JOIN tasks t ON t.task_id=e.task_id
+                LEFT JOIN batches b ON b.batch_id=e.batch_id
+                WHERE e.thread_id=? AND e.status='pending' ORDER BY e.event_id
                 """,
                 (thread_id,),
             ).fetchall()
-            valid: list[dict[str, Any]] = []
-            for r in rows:
-                ev = dict(r)
-                # Double-check anti-ghost / anti-dup against latest task/batch state
-                if ev["task_id"] and ev["event_type"] == "task_exit":
-                    trow = conn.execute(
-                        "SELECT cancel_requested, is_daemon, consumed_by FROM tasks WHERE task_id = ?",
-                        (ev["task_id"],),
-                    ).fetchone()
-                    if not trow or trow["cancel_requested"] or trow["is_daemon"] or trow["consumed_by"] is not None:
-                        conn.execute(
-                            "UPDATE wakeup_events SET status = 'dropped' WHERE event_id = ?",
-                            (ev["event_id"],),
-                        )
-                        continue
-                if ev["batch_id"] and ev["event_type"] == "batch_done":
-                    brow = conn.execute(
-                        "SELECT cancel_requested FROM batches WHERE batch_id = ?",
-                        (ev["batch_id"],),
-                    ).fetchone()
-                    if not brow or brow["cancel_requested"]:
-                        conn.execute(
-                            "UPDATE wakeup_events SET status = 'dropped' WHERE event_id = ?",
-                            (ev["event_id"],),
-                        )
-                        continue
-                conn.execute(
-                    "UPDATE wakeup_events SET status = 'processing' WHERE event_id = ?",
-                    (ev["event_id"],),
+            valid = []
+            for row in rows:
+                state = row["task_status"] if row["task_id"] else row["batch_status"]
+                stale = (
+                    not state or row["task_cancelled"] or row["batch_cancelled"]
+                    or row["is_daemon"] or row["consumed_by"]
+                    or (row["event_type"].endswith("_timeout") and state != "running")
                 )
-                valid.append(ev)
+                conn.execute(
+                    "UPDATE wakeup_events SET status=? WHERE event_id=?",
+                    ("dropped" if stale else "processing", row["event_id"]),
+                )
+                if not stale:
+                    valid.append(dict(row))
+            if not valid:
+                # Closing the empty-queue/lease-release race prevents lost late arrivals.
+                conn.execute("DELETE FROM wakeup_leases WHERE thread_id=? AND owner_token=?",
+                             (thread_id, owner_token))
             return valid
 
     def finalize_wakeup_events(
-        self,
-        events: list[dict[str, Any]],
-        *,
-        success: bool,
-        attempts: int,
-        error: Optional[str] = None,
+        self, events: list[dict[str, Any]], *, status: str, attempts: int,
+        receipt: dict[str, Any], error: Optional[str] = None,
     ) -> None:
-        now = time.time()
-        ev_status = "sent" if success else "failed"
+        sent = status in ("sent", "queued_only")
         with self.transaction() as conn:
-            for ev in events:
+            for event in events:
                 conn.execute(
                     """
-                    UPDATE wakeup_events
-                    SET status = ?, attempts = ?, last_error = ?, sent_at = ?
-                    WHERE event_id = ?
+                    UPDATE wakeup_events SET status=?, attempts=attempts+?, last_error=?,
+                        sent_at=?, payload_json=? WHERE event_id=?
                     """,
-                    (ev_status, attempts, error, now if success else None, ev["event_id"]),
+                    (status, attempts, error, time.time() if sent else None,
+                     json.dumps(receipt), event["event_id"]),
                 )
-                if ev["task_id"] and ev["event_type"] == "task_exit":
+                if event["event_type"] == "task_exit":
                     conn.execute(
-                        """
-                        UPDATE tasks
-                        SET wakeup_status = ?,
-                            consumed_by = CASE WHEN ? THEN COALESCE(consumed_by, 'wakeup') ELSE consumed_by END
-                        WHERE task_id = ?
-                        """,
-                        (ev_status, 1 if success else 0, ev["task_id"]),
+                        "UPDATE tasks SET wakeup_status=?, consumed_by=CASE WHEN ? THEN "
+                        "COALESCE(consumed_by,'wakeup') ELSE consumed_by END WHERE task_id=?",
+                        (status, int(sent), event["task_id"]),
                     )
-                if ev["batch_id"] and ev["event_type"] == "batch_done":
-                    conn.execute(
-                        "UPDATE batches SET wakeup_status = ? WHERE batch_id = ?",
-                        (ev_status, ev["batch_id"]),
-                    )
+                elif event["event_type"] == "batch_done":
+                    conn.execute("UPDATE batches SET wakeup_status=? WHERE batch_id=?",
+                                 (status, event["batch_id"]))
 
     def recent_wakeup_events(self, limit: int = 10) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM wakeup_events ORDER BY event_id DESC LIMIT ?", (limit,)
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def recover_events(self, thread_id: str, is_alive: Any) -> dict[str, int]:
+        """Re-arm undelivered events in one thread without re-executing any work."""
+        with self.transaction() as conn:
+            owner = conn.execute(
+                "SELECT owner_pid FROM wakeup_leases WHERE thread_id=?", (thread_id,)
+            ).fetchone()
+            if not owner or not is_alive(owner["owner_pid"]):
+                # The old sender may have died between acceptance and persisting its receipt.
+                conn.execute(
+                    "UPDATE wakeup_events SET status='uncertain' "
+                    "WHERE thread_id=? AND status='processing'", (thread_id,),
+                )
+            held = conn.execute(
+                "SELECT t.task_id,t.supervisor_pid FROM wakeup_events e JOIN tasks t USING(task_id) "
+                "WHERE e.thread_id=? AND e.status='held'", (thread_id,),
+            ).fetchall()
+            for row in held:
+                if not is_alive(row["supervisor_pid"]):
+                    conn.execute("UPDATE tasks SET sync_active=0 WHERE task_id=?", (row["task_id"],))
+                    conn.execute(
+                        "UPDATE wakeup_events SET status='pending' WHERE status='held' AND task_id=?",
+                        (row["task_id"],),
+                    )
+            conn.execute(
+                "UPDATE wakeup_events SET status='pending' WHERE thread_id=? AND status='failed'",
+                (thread_id,),
+            )
+            return dict(conn.execute(
+                "SELECT status,COUNT(*) FROM wakeup_events WHERE thread_id=? "
+                "AND status IN ('pending','uncertain','queued_only') GROUP BY status",
+                (thread_id,),
+            ))
+
     def latest_pending_wakeup_time(self, thread_id: str) -> Optional[float]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT MAX(created_at) AS latest FROM wakeup_events WHERE thread_id = ? AND status = 'pending'",
                 (thread_id,),
@@ -849,14 +840,6 @@ class TaskStore:
             )
             return True
 
-    def renew_wakeup_lease(self, thread_id: str, owner_token: str, ttl_sec: float = 30.0) -> None:
-        now = time.time()
-        with self.transaction() as conn:
-            conn.execute(
-                "UPDATE wakeup_leases SET expires_at = ? WHERE thread_id = ? AND owner_token = ?",
-                (now + ttl_sec, thread_id, owner_token),
-            )
-
     def release_wakeup_lease(self, thread_id: str, owner_token: str) -> None:
         with self.transaction() as conn:
             conn.execute(
@@ -865,7 +848,7 @@ class TaskStore:
             )
 
     def list_batches(self, limit: int = 20) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM batches ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()

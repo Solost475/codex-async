@@ -68,7 +68,7 @@ def launch_supervisor_for_task(
     state_dir: Path,
     task: dict[str, Any],
     prompt_file: Optional[Path] = None,
-) -> int:
+) -> Optional[int]:
     task_dir = Path(task["log_path"]).parent
     sup_log = task_dir / "supervisor.log"
     argv = [
@@ -82,12 +82,28 @@ def launch_supervisor_for_task(
     ]
     if prompt_file is not None:
         argv.extend(["--prompt-file", str(prompt_file)])
-    sup_pid = spawn_detached_process(
-        argv,
-        cwd=task["cwd"],
-        env=_supervisor_env(),
-        log_path=sup_log,
-    )
+    try:
+        sup_pid = spawn_detached_process(
+            argv,
+            # A missing job cwd is a child launch failure. Let the supervisor record it.
+            cwd=str(state_dir),
+            env=_supervisor_env(),
+            log_path=sup_log,
+        )
+    except OSError as exc:
+        # A failed spawn must also count toward the batch barrier.
+        failed, ready = store.record_task_finish(
+            task["task_id"], exit_code=None, error_message=f"Supervisor launch failed: {exc}",
+        )
+        if not task["batch_id"]:
+            store.mark_manual_consumed(task["task_id"])
+            raise
+        if ready or failed["wakeup_status"] == "queued":
+            from .wakeup import flush_thread_wakeups
+
+            flush_thread_wakeups(store, state_dir, thread_id=task["thread_id"],
+                                  codex_home=task["codex_home"], codex_bin=task["codex_bin"])
+        return None
     store.set_supervisor_pid(task["task_id"], sup_pid)
     return sup_pid
 
@@ -238,7 +254,7 @@ def launch_batch(
     batch = store.create_batch(
         batch_id=batch_id,
         name=name,
-        thread_id=thread_id if wakeup_enabled else None,
+        thread_id=thread_id,
         codex_home=chome,
         codex_bin=cbin,
         wake_mode=effective_wake_mode,
@@ -251,65 +267,73 @@ def launch_batch(
     prepared: list[tuple[dict[str, Any], Optional[Path]]] = []
     per_task_wake = effective_wake_mode == "each"
 
-    for idx, spec in enumerate(specs, 1):
-        kind = str(spec.get("type") or ("agent" if "prompt" in spec else "cmd")).lower()
-        item_cwd = str(spec.get("cwd") or default_cwd)
-        item_timeout = spec.get("notify_timeout_sec")
-        if kind == "agent":
-            role = str(spec.get("role") or spec.get("name") or f"subagent-{idx}")
-            prompt = str(spec.get("prompt") or "").strip()
-            if not prompt:
-                raise ValueError(f"Batch item #{idx} ({role}) is missing a non-empty `prompt`.")
-            task, pfile = prepare_subagent_task(
-                store,
-                state_dir,
-                role=role,
-                prompt=prompt,
-                cwd=item_cwd,
-                sandbox=str(spec.get("sandbox") or default_sandbox),
-                model=spec.get("model") or default_model,
-                worktree=bool(spec.get("worktree", False)),
-                ephemeral=bool(spec.get("ephemeral", True)),
-                thread_id=thread_id if wakeup_enabled else None,
-                codex_home=chome,
-                codex_bin=cbin,
-                wakeup_enabled=per_task_wake,
-                notify_timeout_sec=item_timeout,
-                batch_id=batch_id,
-                extra_args=spec.get("extra_args"),
-            )
-            prepared.append((task, pfile))
-        else:
-            item_name = str(spec.get("name") or f"task-{idx}")
-            if "shell" in spec and spec["shell"]:
-                command: Any = str(spec["shell"])
-                shell_mode = True
-            elif isinstance(spec.get("cmd"), str):
-                command = spec["cmd"]
-                shell_mode = True
-            elif isinstance(spec.get("cmd"), list) and spec["cmd"]:
-                command = [str(x) for x in spec["cmd"]]
-                shell_mode = False
+    try:
+        for idx, spec in enumerate(specs, 1):
+            kind = str(spec.get("type") or ("agent" if "prompt" in spec else "cmd")).lower()
+            item_cwd = str(spec.get("cwd") or default_cwd)
+            item_timeout = spec.get("notify_timeout_sec")
+            if item_timeout is not None and not isinstance(item_timeout, int):
+                raise ValueError(f"Batch item #{idx} requires integer notify_timeout_sec.")
+            if kind == "agent":
+                role = str(spec.get("role") or spec.get("name") or f"subagent-{idx}")
+                prompt = str(spec.get("prompt") or "").strip()
+                if not prompt:
+                    raise ValueError(f"Batch item #{idx} ({role}) is missing a non-empty `prompt`.")
+                task, pfile = prepare_subagent_task(
+                    store,
+                    state_dir,
+                    role=role,
+                    prompt=prompt,
+                    cwd=item_cwd,
+                    sandbox=str(spec.get("sandbox") or default_sandbox),
+                    model=spec.get("model") or default_model,
+                    worktree=bool(spec.get("worktree", False)),
+                    ephemeral=bool(spec.get("ephemeral", True)),
+                    thread_id=thread_id,
+                    codex_home=chome,
+                    codex_bin=cbin,
+                    wakeup_enabled=per_task_wake,
+                    notify_timeout_sec=item_timeout,
+                    batch_id=batch_id,
+                    extra_args=spec.get("extra_args"),
+                )
+                prepared.append((task, pfile))
             else:
-                raise ValueError(f"Batch item #{idx} ({item_name}) requires `shell` or `cmd`.")
-            task = create_and_launch_cmd_task(
-                store,
-                state_dir,
-                command=command,
-                shell_mode=shell_mode,
-                cwd=item_cwd,
-                name=item_name,
-                thread_id=thread_id if wakeup_enabled else None,
-                codex_home=chome,
-                codex_bin=cbin,
-                is_daemon=False,
-                sync_active=False,
-                wakeup_enabled=per_task_wake,
-                notify_timeout_sec=item_timeout,
-                batch_id=batch_id,
-                start_now=False,
-            )
-            prepared.append((task, None))
+                item_name = str(spec.get("name") or f"task-{idx}")
+                if "shell" in spec and spec["shell"]:
+                    command: Any = str(spec["shell"])
+                    shell_mode = True
+                elif isinstance(spec.get("cmd"), str):
+                    command = spec["cmd"]
+                    shell_mode = True
+                elif isinstance(spec.get("cmd"), list) and spec["cmd"]:
+                    command = [str(x) for x in spec["cmd"]]
+                    shell_mode = False
+                else:
+                    raise ValueError(f"Batch item #{idx} ({item_name}) requires `shell` or `cmd`.")
+                task = create_and_launch_cmd_task(
+                    store,
+                    state_dir,
+                    command=command,
+                    shell_mode=shell_mode,
+                    cwd=item_cwd,
+                    name=item_name,
+                    thread_id=thread_id,
+                    codex_home=chome,
+                    codex_bin=cbin,
+                    is_daemon=False,
+                    sync_active=False,
+                    wakeup_enabled=per_task_wake,
+                    notify_timeout_sec=item_timeout,
+                    batch_id=batch_id,
+                    start_now=False,
+                )
+                prepared.append((task, None))
+    except Exception:
+        # No supervisor is running yet. Close every prepared record and the plan link.
+        for task in store.request_cancel_batch(batch_id):
+            store.record_task_finish(task["task_id"], exit_code=None)
+        raise
 
     # Phase 2: Spawn detached supervisors for all tasks in the batch
     launched_tasks: list[dict[str, Any]] = []

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import subprocess
@@ -10,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from . import app_server
 from .paths import (
     build_codex_argv,
     format_duration,
@@ -22,6 +24,7 @@ from .paths import (
     truncate_text,
 )
 from .proc import CREATE_NO_WINDOW, is_pid_alive
+from .steps import batch_steps, checklist, read_plan, render_plan
 from .store import TaskStore
 
 DEFAULT_DEBOUNCE_SEC = 2.0
@@ -77,7 +80,7 @@ def _format_single_task_event(store: TaskStore, ev: dict[str, Any]) -> str:
     if ev["event_type"] == "task_timeout":
         tail = read_bounded_log(Path(task["log_path"]), tail_lines=12, max_chars=900)["text"].strip()
         lines = [
-            f"[codex-async reminder] Background task is still running past its timeout alert.",
+            "[codex-async reminder] Background task is still running past its timeout alert.",
             f"- task_id: {task['task_id']} ({label})",
             f"- kind: {task['kind']} | status: {task['status']} | elapsed: {dur} | timeout_alert: {task.get('notify_timeout_sec')}s",
             f"- cwd: {task['cwd']}",
@@ -96,7 +99,7 @@ def _format_single_task_event(store: TaskStore, ev: dict[str, Any]) -> str:
     if task["kind"] == "agent":
         excerpt = _read_agent_excerpt(task, max_chars=1100)
         lines = [
-            f"[codex-async wakeup] Background subagent finished.",
+            "[codex-async wakeup] Background subagent finished.",
             f"- task_id: {task['task_id']} | role: {label}",
             f"- status: {task['status']} | exit_code: {task['exit_code']} | duration: {dur}",
             f"- last_message_path: {task.get('last_message_path') or '-'}",
@@ -117,7 +120,7 @@ def _format_single_task_event(store: TaskStore, ev: dict[str, Any]) -> str:
 
     tail = read_bounded_log(Path(task["log_path"]), tail_lines=18, max_chars=1000)["text"].strip()
     lines = [
-        f"[codex-async wakeup] Background task finished.",
+        "[codex-async wakeup] Background task finished.",
         f"- task_id: {task['task_id']}" + (f" ({label})" if label != task["task_id"] else ""),
         f"- status: {task['status']} | exit_code: {task['exit_code']} | duration: {dur}",
         f"- cwd: {task['cwd']}",
@@ -154,6 +157,7 @@ def _format_batch_event(store: TaskStore, ev: dict[str, Any]) -> str:
         lines = [
             f"[codex-async reminder] Batch `{batch['batch_id']}` ({batch['name'] or 'unnamed'}) exceeded timeout alert ({batch.get('notify_timeout_sec')}s).",
             f"- progress: {ok_cnt} completed, {fail_cnt} failed, {run_cnt} running, {kill_cnt} killed (total {len(tasks)}, elapsed {dur})",
+            checklist(batch_steps(tasks), limit=8),
         ]
         for t in tasks:
             label = t.get("role") or t.get("name") or t["task_id"]
@@ -171,6 +175,7 @@ def _format_batch_event(store: TaskStore, ev: dict[str, Any]) -> str:
         + (f" ({batch['name']})" if batch.get("name") else "")
         + f" finished: {batch['status']}",
         f"- summary: {ok_cnt}/{len(tasks)} succeeded, {fail_cnt} failed, {kill_cnt} killed | duration: {dur}",
+        checklist(batch_steps(tasks), limit=8),
     ]
     per_item_budget = max(240, min(750, 2400 // max(1, len(tasks))))
     for t in tasks:
@@ -203,7 +208,7 @@ def _format_batch_event(store: TaskStore, ev: dict[str, Any]) -> str:
     return msg
 
 
-def format_wakeup_message(store: TaskStore, events: list[dict[str, Any]]) -> str:
+def _event_summary(store: TaskStore, events: list[dict[str, Any]]) -> str:
     if len(events) == 1:
         ev = events[0]
         if ev["event_type"] in ("batch_done", "batch_timeout"):
@@ -228,6 +233,34 @@ def format_wakeup_message(store: TaskStore, events: list[dict[str, Any]]) -> str
     )
     msg, _ = truncate_text("\n".join(lines), MERGED_WAKEUP_MAX_CHARS, keep="head_tail")
     return msg
+
+
+def format_wakeup_message(store: TaskStore, events: list[dict[str, Any]]) -> str:
+    """Restore the same plan that launched each job, even after a new user request."""
+    summary = _event_summary(store, events)
+    plans = {}
+    for event in events:
+        job_id = event.get("batch_id") or event.get("task_id")
+        if event.get("task_id"):
+            task = store.get_task(job_id)
+            if task and task["batch_id"]:
+                job_id = task["batch_id"]
+        plan = read_plan(store, job_id=job_id)
+        if plan:
+            plans[plan["plan_id"]] = render_plan(plan, limit=5)
+    if not plans:
+        return summary
+
+    context = "\n".join(plans.values())
+    context, _ = truncate_text(context, max_chars=1000, keep="head")
+    continuation = (
+        "Check the result against the active step and latest user instructions. "
+        "Update steps after verification, then continue the next authorized action. "
+        "If blocked on other tasks, yield until their events arrive."
+    )
+    limit = SINGLE_WAKEUP_MAX_CHARS if len(events) == 1 and not events[0].get("batch_id") else MERGED_WAKEUP_MAX_CHARS
+    summary, _ = truncate_text(summary, max_chars=limit - len(context) - len(continuation) - 4, keep="head")
+    return f"{summary}\n\n{context}\n{continuation}"
 
 
 def deliver_codex_queue(
@@ -290,6 +323,8 @@ def deliver_codex_queue(
             if res.returncode == 0:
                 return True, attempts, combined or None
             last_err = f"exit={res.returncode}: {combined[:400]}"
+        except subprocess.TimeoutExpired as exc:
+            raise app_server.Unconfirmed("queue acknowledgement timed out") from exc
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
             _append_wakeup_log(
@@ -312,6 +347,45 @@ def _append_wakeup_log(path: Optional[Path], line: str) -> None:
         pass
 
 
+def _deliver(
+    codex_bin: Optional[str], codex_home: Optional[str], thread_id: str,
+    message: str, audit_log: Path,
+) -> tuple[str, int, dict[str, Any], Optional[str]]:
+    """Prefer a real tool result. Only fall back when submission definitely failed."""
+    resolved = resolve_codex_bin(explicit=codex_bin, codex_home=codex_home)
+    mode = os.environ.get("CODEX_ASYNC_TRANSPORT", "auto")
+    if mode not in ("auto", "native", "queue"):
+        return "failed", 0, {}, "Invalid CODEX_ASYNC_TRANSPORT"
+    if not resolved:
+        return "failed", 0, {}, "Codex CLI unavailable"
+    if mode != "queue" and (mode == "native" or get_daemon_socket_path(codex_home).exists()):
+        try:
+            with app_server.connect(resolved, codex_home) as client:
+                turn_id = client.deliver(thread_id, message)
+            return "sent", 1, {"transport": "native", "turn_id": turn_id}, None
+        except app_server.Unconfirmed as exc:
+            return "uncertain", 1, {"transport": "native"}, str(exc)
+        except (OSError, ValueError, KeyError, http.client.HTTPException, app_server.Rejected) as exc:
+            reason = f"App Server unavailable: {exc}"
+            if mode == "native":
+                return "failed", 1, {"transport": "native"}, reason
+            _append_wakeup_log(audit_log, reason)
+    try:
+        ok, attempts, detail = deliver_codex_queue(
+            codex_bin=resolved, codex_home=codex_home, thread_id=thread_id,
+            message=message, audit_log_path=audit_log,
+        )
+    except app_server.Unconfirmed as exc:
+        return "uncertain", 1, {"transport": "queue"}, str(exc)
+    if not ok:
+        return "failed", attempts, {"transport": "queue"}, detail
+    # codex queue can exit 0 with a warning when the resume portion failed.
+    output = (detail or "").lower()
+    if "resume" in output and any(word in output for word in ("warn", "fail", "could not")):
+        return "queued_only", attempts, {"transport": "queue"}, detail
+    return "sent", attempts, {"transport": "queue"}, None
+
+
 def flush_thread_wakeups(
     store: TaskStore,
     state_dir: Path,
@@ -326,7 +400,7 @@ def flush_thread_wakeups(
     owner_token = uuid.uuid4().hex
     owner_pid = os.getpid()
     if not store.try_acquire_wakeup_lease(
-        thread_id, owner_token, owner_pid, ttl_sec=35.0, is_pid_alive_fn=is_pid_alive
+        thread_id, owner_token, owner_pid, ttl_sec=150.0, is_pid_alive_fn=is_pid_alive
     ):
         # Another worker is actively debouncing & will claim and deliver our pending event.
         return True
@@ -337,46 +411,36 @@ def flush_thread_wakeups(
     audit_log = state_dir / "logs" / "wakeup.log"
 
     try:
-        # Short debounce window to coalesce simultaneous task completions
-        if deb > 0:
-            start = time.monotonic()
-            last_seen = store.latest_pending_wakeup_time(thread_id) or time.time()
-            while True:
-                now_m = time.monotonic()
-                elapsed = now_m - start
-                if elapsed >= max_wait:
-                    break
-                latest = store.latest_pending_wakeup_time(thread_id)
-                if latest is None:
-                    return True
-                if latest > last_seen:
-                    last_seen = latest
-                quiet_for = time.time() - last_seen
-                if quiet_for >= deb and elapsed >= deb:
-                    break
-                time.sleep(min(0.1, deb / 2.0))
+        # Sleep only until a real quiet-window deadline. An arrival can extend
+        # that deadline, but there is no fixed-interval database check.
+        deadline = time.monotonic() + max_wait
+        delay = deb
+        while delay > 0:
+            time.sleep(delay)
+            latest = store.latest_pending_wakeup_time(thread_id)
+            if latest is None:
+                break
+            delay = min(deadline - time.monotonic(), latest + deb - time.time())
 
-        # Loop in case new events arrived while we were invoking `codex queue`
         delivered_any = True
         while True:
-            store.renew_wakeup_lease(thread_id, owner_token, ttl_sec=40.0)
-            events = store.claim_pending_wakeups(thread_id)
+            events = store.claim_pending_wakeups(thread_id, owner_token)
             if not events:
                 break
-            chosen_bin = codex_bin or next((e["codex_bin"] for e in events if e.get("codex_bin")), None)
-            chosen_home = codex_home or next((e["codex_home"] for e in events if e.get("codex_home")), None)
-            msg = format_wakeup_message(store, events)
-            ok, attempts, err = deliver_codex_queue(
-                codex_bin=chosen_bin,
-                codex_home=chosen_home,
-                thread_id=thread_id,
-                message=msg,
-                audit_log_path=audit_log,
+            message = format_wakeup_message(store, events)
+            status, attempts, receipt, error = _deliver(
+                events[0]["codex_bin"] or codex_bin, events[0]["codex_home"] or codex_home,
+                thread_id, message, audit_log,
             )
-            store.finalize_wakeup_events(events, success=ok, attempts=attempts, error=err)
-            if not ok:
+            store.finalize_wakeup_events(
+                events, status=status, attempts=attempts, receipt=receipt, error=error,
+            )
+            _append_wakeup_log(
+                audit_log,
+                f"thread={thread_id} events={[e['event_id'] for e in events]} status={status} receipt={receipt}",
+            )
+            if status != "sent":
                 delivered_any = False
-                break
         return delivered_any
     finally:
         store.release_wakeup_lease(thread_id, owner_token)

@@ -9,6 +9,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -22,15 +23,16 @@ from .paths import (
     is_windows,
     is_wsl,
     read_bounded_log,
-    resolve_codex_bin,
 )
 from .proc import (
     CREATE_NO_WINDOW,
+    ControlServer,
     encode_input_bytes,
     is_pid_alive,
     send_control_request,
     terminate_process_tree,
 )
+from .steps import batch_steps, checklist, read_plan, render_plan, update_steps
 from .store import TERMINAL_TASK_STATUSES, TaskStore
 from .subagent import (
     create_and_launch_cmd_task,
@@ -38,7 +40,7 @@ from .subagent import (
     launch_supervisor_for_task,
     prepare_subagent_task,
 )
-from .wakeup import probe_daemon_status
+from .wakeup import flush_thread_wakeups, probe_daemon_status
 
 
 def _reconcile_task(store: TaskStore, task: dict[str, Any]) -> dict[str, Any]:
@@ -48,9 +50,10 @@ def _reconcile_task(store: TaskStore, task: dict[str, Any]) -> dict[str, Any]:
     age = time.time() - float(task["created_at"])
     sup_pid = task.get("supervisor_pid")
     child_pid = task.get("child_pid")
-    if sup_pid and age > 1.0 and not is_pid_alive(sup_pid):
+    if age > (1.0 if sup_pid else 30.0) and not is_pid_alive(sup_pid):
         if not child_pid or not is_pid_alive(child_pid):
-            store.mark_orphaned(task["task_id"])
+            store.record_task_finish(task["task_id"], exit_code=None, orphaned=True,
+                                     error_message="supervisor process exited unexpectedly")
             return store.get_task(task["task_id"]) or task
     return task
 
@@ -68,6 +71,13 @@ def _emit(data: Any, as_json: bool, human_text: str) -> None:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(human_text)
+
+
+def _attach_plan(store: TaskStore, payload: dict[str, Any], lines: list[str]) -> None:
+    plan = read_plan(store, job_id=payload.get("batch_id") or payload["task_id"])
+    if plan:
+        payload["plan"] = plan
+        lines.append(render_plan(plan, limit=6))
 
 
 def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
@@ -113,33 +123,42 @@ def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int
         wakeup_enabled=wakeup_enabled,
         notify_timeout_sec=args.notify_timeout,
         batch_id=args.batch,
-        start_now=True,
+        start_now=False,
     )
     task_id = task["task_id"]
+    ready = threading.Event()
+    finished = threading.Event()
+    deadline = time.monotonic() + wait_ms / 1000
 
-    # Sync waiting window (like Antigravity WaitMsBeforeAsync)
-    if wait_ms > 0:
-        deadline = time.monotonic() + (wait_ms / 1000.0)
-        while time.monotonic() < deadline:
-            cur = store.get_task(task_id)
-            if cur and cur["status"] in TERMINAL_TASK_STATUSES:
-                claimed = store.claim_sync_completion(task_id) or cur
-                return _print_sync_result(claimed, args.json, args.max_chars)
-            time.sleep(0.05)
+    def handoff(request: dict[str, Any]) -> dict[str, Any]:
+        if request["action"] == "finished":
+            store.claim_sync_completion(task_id)
+            finished.set()
+        ready.set()
+        return {"ok": True, "deadline": deadline}
 
-        # Atomically hand off to async reactive wakeup; if it finished right at the boundary, claim sync!
-        released = store.release_to_async(task_id)
-        if not released:
-            claimed = store.claim_sync_completion(task_id)
-            if claimed:
-                return _print_sync_result(claimed, args.json, args.max_chars)
-
-    # Wait briefly (up to 0.5s) for child_pid to appear for clean reporting
-    t_wait = time.monotonic() + 0.5
+    # The supervisor signals readiness and exit over local IPC. SQLite arbitrates
+    # completion exactly on the boundary between synchronous and detached delivery.
+    listener = ControlServer(Path(task["log_path"]).parent, handoff, name="handoff")
+    try:
+        listener.start()
+    except OSError as exc:
+        store.record_task_finish(task_id, exit_code=None, error_message=f"Handoff failed: {exc}")
+        store.mark_manual_consumed(task_id)
+        raise
+    try:
+        launch_supervisor_for_task(store, state_dir, task)
+        if wait_ms:
+            finished.wait(max(0.0, deadline - time.monotonic()))
+            if not store.release_to_async(task_id):
+                claimed = store.claim_sync_completion(task_id)
+                if claimed:
+                    return _print_sync_result(store, claimed, args.json, args.max_chars)
+        else:
+            ready.wait(0.5)
+    finally:
+        listener.stop()
     cur = store.get_task(task_id) or task
-    while cur["child_pid"] is None and cur["status"] == "starting" and time.monotonic() < t_wait:
-        time.sleep(0.03)
-        cur = store.get_task(task_id) or cur
 
     mode_desc = (
         "daemon (no completion wakeup)"
@@ -172,6 +191,7 @@ def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int
         f"cwd: {cur['cwd']}",
         f"log_path: {cur['log_path']}",
     ]
+    _attach_plan(store, payload, lines)
     if cur["notify_timeout_sec"]:
         lines.append(f"notify_timeout_sec: {cur['notify_timeout_sec']}")
     if is_daemon:
@@ -186,7 +206,7 @@ def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int
     return 0
 
 
-def _print_sync_result(task: dict[str, Any], as_json: bool, max_chars: int) -> int:
+def _print_sync_result(store: TaskStore, task: dict[str, Any], as_json: bool, max_chars: int) -> int:
     log_info = read_bounded_log(Path(task["log_path"]), tail_lines=120, max_chars=max_chars)
     dur = None
     if task.get("finished_at") and (task.get("started_at") or task.get("created_at")):
@@ -206,6 +226,7 @@ def _print_sync_result(task: dict[str, Any], as_json: bool, max_chars: int) -> i
         f"[SYNC_TASK_FINISHED] task_id={task['task_id']} status={task['status']} exit_code={task['exit_code']} duration={format_duration(dur)}",
         f"log_path: {task['log_path']}",
     ]
+    _attach_plan(store, payload, lines)
     if log_info["text"].strip():
         lines.append("--- output ---")
         lines.append(log_info["text"])
@@ -277,6 +298,7 @@ def _cmd_agent(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> i
         f"log_path: {cur['log_path']}",
         f"wakeup_armed: {wakeup_enabled} (thread={thread_id or '-'})",
     ]
+    _attach_plan(store, payload, lines)
     if wakeup_enabled:
         lines.append(
             "action_required: END YOUR TURN NOW (or dispatch remaining parallel work first, then end your turn). Do NOT poll. You will be woken automatically with the subagent's summary."
@@ -330,6 +352,7 @@ def _cmd_batch(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> i
         "name": batch["name"],
         "wake_mode": batch["wake_mode"],
         "total_count": batch["total_count"],
+        "steps": batch_steps(tasks),
         "thread_id": batch["thread_id"],
         "tasks": [
             {
@@ -346,15 +369,19 @@ def _cmd_batch(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> i
         "[ASYNC_BATCH_STARTED]",
         f"batch_id: {batch['batch_id']} ({batch['name']})",
         f"count: {batch['total_count']} | wake_mode: {batch['wake_mode']} | thread: {batch['thread_id'] or '-'}",
+        checklist(payload["steps"], limit=8),
     ]
     for t in tasks:
         label = t["role"] or t["name"]
         extra = f" report={t['last_message_path']}" if t["last_message_path"] else ""
         lines.append(f"  - {t['task_id']} [{t['kind']}:{label}] log={t['log_path']}{extra}")
-    if batch["wake_mode"] != "none":
+    _attach_plan(store, payload, lines)
+    if batch["wake_mode"] == "all":
         lines.append(
             "action_required: END YOUR TURN NOW and wait passively. Do NOT poll. You will receive ONE aggregated wakeup when the batch completes."
         )
+    elif batch["wake_mode"] == "each":
+        lines.append("End the turn. Each task can wake this thread with updated batch progress.")
     _emit(payload, args.json, "\n".join(lines))
     return 0
 
@@ -402,6 +429,64 @@ def _cmd_list(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> in
     return 0
 
 
+def _cmd_recover(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    thread_id = _resolve_thread_id(args.thread)
+    if not thread_id:
+        raise ValueError("Recovery requires CODEX_THREAD_ID or --thread.")
+    orphaned = []
+    for task in store.list_tasks(thread_id=thread_id, include_finished=False, limit=-1):
+        if _reconcile_task(store, task)["status"] == "orphaned":
+            orphaned.append(task["task_id"])
+    counts = store.recover_events(thread_id, is_pid_alive)
+    pending = counts.get("pending", 0)
+    ok = not pending or flush_thread_wakeups(
+        store, state_dir, thread_id=thread_id, codex_home=args.codex_home,
+        codex_bin=args.codex_bin, debounce_sec=0,
+    )
+    payload = {
+        "thread_id": thread_id, "orphaned": orphaned, "pending_before_dispatch": pending,
+        "uncertain": counts.get("uncertain", 0), "queued_only": counts.get("queued_only", 0),
+        "dispatch_ok": ok,
+    }
+    _emit(payload, args.json, " ".join(f"{k}={v}" for k, v in payload.items()))
+    return 0 if ok else 1
+
+
+def _cmd_update_steps(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    thread = _resolve_thread_id(args.thread)
+    spec = sys.stdin.read() if args.spec == "-" else Path(args.spec).read_text(encoding="utf-8")
+    plan_id = update_steps(store, thread, json.loads(spec), new=args.new, after=args.after)
+    plan = read_plan(store, plan_id=plan_id)
+    _emit(plan, args.json, render_plan(plan))
+    return 0
+
+
+def _cmd_steps(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    # A progress snapshot must leave the scheduled completion message intact.
+    if not args.id or args.id.startswith("p_"):
+        plan = read_plan(store, thread_id=_resolve_thread_id(args.thread),
+                         plan_id=args.id, history=args.history)
+        if not plan:
+            print("No matching conversation plan.", file=sys.stderr)
+            return 1
+        _emit(plan, args.json, render_plan(plan))
+        return 0
+    batch = store.get_batch(args.id)
+    tasks = store.list_batch_tasks(args.id) if batch else [store.get_task(args.id)]
+    if not batch and not tasks[0]:
+        print(f"Unknown task or batch {args.id}", file=sys.stderr)
+        return 1
+    steps = batch_steps([_reconcile_task(store, t) for t in tasks])
+    payload = {
+        "id": args.id,
+        "completed": sum(s["status"] == "done" for s in steps),
+        "total": len(steps),
+        "steps": steps,
+    }
+    _emit(payload, args.json, checklist(steps))
+    return 0
+
+
 def _cmd_status(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
     task = store.get_task(args.task_id)
     if not task:
@@ -429,6 +514,7 @@ def _cmd_status(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> 
         f"cwd: {task['cwd']}",
         f"log_path: {task['log_path']} ({log_info['size_bytes']} bytes)",
     ]
+    _attach_plan(store, payload, lines)
     if task.get("last_message_path"):
         lines.append(f"last_message_path: {task['last_message_path']}")
     if task.get("error_message"):
@@ -513,6 +599,10 @@ def _kill_one_task(store: TaskStore, task_id: str, *, grace_sec: float, force: b
     if not task:
         return {"task_id": task_id, "ok": False, "error": "not found"}
 
+    if task["status"] in TERMINAL_TASK_STATUSES:
+        return {"task_id": task_id, "ok": True, "status": task["status"],
+                "wakeup_status": task["wakeup_status"]}
+
     # Step 2: Ask supervisor cleanly via control channel if responsive
     if task.get("control_path") and Path(task["control_path"]).exists():
         send_control_request(
@@ -530,16 +620,11 @@ def _kill_one_task(store: TaskStore, task_id: str, *, grace_sec: float, force: b
             force=force,
         )
 
-    # Wait briefly for supervisor to finalize `killed` status cleanly
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        cur = store.get_task(task_id)
-        if cur and cur["status"] in TERMINAL_TASK_STATUSES:
-            return {"task_id": task_id, "ok": True, "status": cur["status"], "wakeup_status": cur["wakeup_status"]}
-        time.sleep(0.05)
-
-    store.mark_killed_final(task_id)
-    cur = store.get_task(task_id) or task
+    # The IPC handler acknowledges after commit. Reconcile a lost supervisor once.
+    cur, batch = store.record_task_finish(task_id, exit_code=None)
+    if batch:
+        flush_thread_wakeups(store, store.db_path.parent, thread_id=batch["thread_id"],
+                             codex_home=batch["codex_home"], codex_bin=batch["codex_bin"])
     return {"task_id": task_id, "ok": True, "status": cur["status"], "wakeup_status": cur["wakeup_status"]}
 
 
@@ -617,6 +702,7 @@ def _cmd_doctor(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> 
         "state_dir": str(state_dir),
         "codex_bin": daemon["codex_bin"],
         "codex_version": codex_version,
+        "transport": os.environ.get("CODEX_ASYNC_TRANSPORT", "auto"),
         "codex_thread_id_env": os.environ.get("CODEX_THREAD_ID") or None,
         "daemon_running": daemon["daemon_running"],
         "daemon_socket": daemon["socket_path"],
@@ -635,6 +721,7 @@ def _cmd_doctor(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> 
         f"- state_dir:       {info['state_dir']}",
         f"- codex_bin:       {info['codex_bin'] or 'NOT FOUND'}",
         f"- codex_version:   {info['codex_version'] or '-'}",
+        f"- transport:       {info['transport']}",
         f"- daemon_running:  {info['daemon_running']} (socket={info['daemon_socket']})",
     ]
     if daemon["error"] and not daemon["daemon_running"]:
@@ -722,6 +809,23 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--limit", type=int, default=20, help="Max items to show")
     pl.add_argument("--json", action="store_true", help="JSON output")
 
+    recover = sub.add_parser("recover", help="Reconcile supervisors and retry undelivered events for one thread")
+    recover.add_argument("--thread", help="Owner thread (default: CODEX_THREAD_ID)")
+    recover.add_argument("--json", action="store_true")
+
+    update = sub.add_parser("update-steps", help="Record a full conversation plan snapshot")
+    update.add_argument("--spec", default="-", help="JSON file, defaults to stdin")
+    update.add_argument("--new", action="store_true", help="Start a separate plan in this thread")
+    update.add_argument("--after", type=int, help="Require this snapshot revision before updating")
+    update.add_argument("--thread", help="Owner thread (default: CODEX_THREAD_ID)")
+    update.add_argument("--json", action="store_true")
+
+    progress = sub.add_parser("steps", help="Read conversation, task or batch progress without consuming wakeups")
+    progress.add_argument("id", nargs="?", help="Plan, task or batch ID (default: this thread's plan)")
+    progress.add_argument("--thread", help="Owner thread (default: CODEX_THREAD_ID)")
+    progress.add_argument("--history", action="store_true", help="Include plan revisions and task attempts")
+    progress.add_argument("--json", action="store_true")
+
     # status
     ps = sub.add_parser("status", help="Inspect task metadata and bounded log tail")
     ps.add_argument("task_id")
@@ -787,6 +891,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         "batch": _cmd_batch,
         "list": _cmd_list,
         "status": _cmd_status,
+        "steps": _cmd_steps,
+        "update-steps": _cmd_update_steps,
+        "recover": _cmd_recover,
         "logs": _cmd_logs,
         "send-input": _cmd_send_input,
         "kill": _cmd_kill,
