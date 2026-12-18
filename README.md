@@ -1,17 +1,24 @@
 # codex-async
 
+**简体中文** · [English](README.en.md) · [快速上手](#快速上手) · [工作原理](#工作原理) · [常见问题](#常见问题)
+
+**让 Codex 在后台跑训练、构建和测试，任务结束后自动唤醒原对话，继续下一步。**
+
+你可以离开，也可以继续聊天。等待期间，Codex 无需反复调用模型查进度，节省 token 和上下文。完整日志留在本机，原对话只收到退出码、耗时、摘要和日志路径。
+
+> 用 $codex-async 在后台训练模型。完成后检查 checkpoint，确认能加载再跑评测，最后把结果发回这里。
+
+**实测** · 在 WSL 上并行跑本地回归测试和 GitHub CI 监控。第一项用时 27 秒，整个批次用时 48.8 秒。两个任务合计只唤醒原对话 **1 次**，Codex 随后核对了 6 项 CI 结果。[查看 CI 记录](https://github.com/Solost475/codex-async/actions/runs/50234527508)
+
 [![CI](https://github.com/Solost475/codex-async/actions/workflows/ci.yml/badge.svg)](https://github.com/Solost475/codex-async/actions/workflows/ci.yml)
-[Quick start](#quick-start) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting) · [中文指南](#中文指南)
 
-`codex-async` runs commands and subagents in the background and wakes the **same Codex conversation** when the work finishes. The agent can end its turn while a build, test suite, or training job runs. The full log stays on disk. Codex receives the exit code, elapsed time, a short excerpt, and a path to the log.
+## 快速上手
 
-Inspired by Google Antigravity’s asynchronous tasks. Works with Codex CLI and Desktop on Linux, macOS, Windows, and WSL2. Requires Python 3.10+ and uses only the standard library.
+项目借鉴了 Google Antigravity 的异步任务机制，支持 Codex CLI 和 Desktop，适用于 Linux、macOS、Windows 和 WSL2。只需 Python 3.10+ 标准库和已登录的 Codex CLI。自动唤醒需要 CLI 支持 `codex app-server proxy` 或 `codex queue --resume`。
 
-## Quick start
+### 1. 安装到 Codex 执行命令的环境
 
-### 1. Install on the host where Codex runs
-
-Use a signed-in Codex CLI with `codex app-server proxy` or `codex queue --resume`. If Desktop connects to WSL, run the installer inside that WSL distribution.
+如果桌面端连接的是 WSL，请在对应的 WSL 发行版里运行下面的命令。
 
 ```bash
 git clone https://github.com/Solost475/codex-async.git
@@ -19,14 +26,14 @@ cd codex-async
 python3 install.py
 ```
 
-On Windows, run `python install.py` in PowerShell. Use `python install.py --wsl` to install on Windows and in the default WSL distribution together.
+在 Windows PowerShell 里，将最后一行换成 `python install.py`。用 `python install.py --wsl` 可以同时安装到 Windows 和默认 WSL 发行版。
 
-The installer creates the launcher in `~/.local/bin`, installs the [Codex skill](codex_async/skill_template/SKILL.md), and runs `codex-async doctor`. Add the launcher directory to `PATH` if the installer reports it missing.
+安装器会把启动脚本放到 `~/.local/bin`，安装 [Codex 技能](codex_async/skill_template/SKILL.md)，并运行 `codex-async doctor`。如果提示找不到启动脚本，把该目录加入 `PATH`。
 
 <details>
-<summary>Install with uv or pip instead</summary>
+<summary>使用 uv 或 pip 安装</summary>
 
-Choose one package manager.
+任选一种包管理器。
 
 ```bash
 uv tool install git+https://github.com/Solost475/codex-async.git
@@ -36,7 +43,7 @@ uv tool install git+https://github.com/Solost475/codex-async.git
 python3 -m pip install git+https://github.com/Solost475/codex-async.git
 ```
 
-Then install the skill and check the local setup.
+然后安装技能并检查环境。
 
 ```bash
 codex-async install-skill
@@ -45,25 +52,21 @@ codex-async doctor
 
 </details>
 
-### 2. Try it in a Codex chat
+### 2. 在对话里试一次
 
-Open this repository in Codex and send the following prompt.
+用 Codex 打开这个仓库，发送下面这句话就能体验完整流程。
 
-> Use $codex-async to run the unit tests in the background. End the turn once the job starts. When the result arrives, check the exit code, summarize any failures, and tell me how many tests ran.
+> 用 $codex-async 在后台跑这个仓库的单元测试。启动后结束当前回合，等结果回来再告诉我跑了多少项、哪些失败了。
 
-To run the same test suite directly from a Codex shell, use the following command.
+也可以让 Codex 直接执行这条命令。Windows 上用 `python` 替换 `python3`。
 
 ```bash
 codex-async run --wait-ms 0 --name tests -- python3 -m unittest discover -s tests
 ```
 
-Use `python` on Windows. Codex normally supplies `CODEX_THREAD_ID` to its shell. From an external terminal, pass `--thread THREAD_ID` before `--` to target an existing conversation. Check the launch output for `reactive wakeup armed`. With wakeups disabled, the process still runs and records its result locally.
+### 3. 确认原对话能自动继续
 
-### 3. Check the result in the original thread
-
-The skill asks Codex to verify the output and continue the next authorized step. You can keep chatting while the job runs. For a progress check, ask Codex to show `codex-async steps` or pass a task or batch ID.
-
-In a v0.2.0 test on WSL, a local regression suite and a GitHub CI watcher ran in parallel. The local suite finished after 27 seconds. The batch finished after 48.8 seconds and sent **one native tool result** to the original conversation. Codex then verified all six CI jobs and marked the plan complete. [View the CI run](https://github.com/Solost475/codex-async/actions/runs/50234527508)
+启动信息中的 `reactive wakeup armed` 表示已启用回传。任务结束时，Codex 会在原对话里检查结果，继续你已交代的下一步。多个任务可以合并成一份清单。
 
 ```text
 2/2 steps
@@ -71,21 +74,23 @@ In a v0.2.0 test on WSL, a local regression suite and a GitHub CI watcher ran in
 - [x] Long-path IPC regression tests
 ```
 
-## Choose when Codex wakes up
+Codex 通常会给它启动的命令传入 `CODEX_THREAD_ID`。如果从外部终端启动，请在 `--` 前加上 `--thread THREAD_ID` 指定目标对话。没有目标对话时，任务仍会运行，结果保存在本机。
 
-| Goal | Command or option | What happens |
+## 选择唤醒时机
+
+| 你想做什么 | 命令或选项 | 实际效果 |
 | --- | --- | --- |
-| Let fast commands finish inline | `run --wait-ms 3000` | The default window is three seconds. A fast result returns directly. A longer job continues in the background. |
-| Start a long job immediately | `run --wait-ms 0` | The caller gets a task ID and log path. |
-| Check for a stalled job | `run --notify-timeout 1800` | One reminder fires if the job is still running 30 minutes after handoff. The job keeps running. |
-| Run independent workers | `batch --wake-mode all` | One summary arrives after every worker finishes, including failed attempts. Use `each` for individual results or `none` for silent execution. |
-| Delegate a review | `agent --role ... --prompt ...` | A separate `codex exec` process returns a report excerpt and the path to its final message. |
-| Keep a server running | `run --daemon` | The server detaches immediately with completion notifications disabled. |
-| Record a job silently | `run --no-wake` | Inspect the result locally by task ID. |
+| 快命令直接返回 | `run --wait-ms 3000` | 默认等 3 秒，超出后自动转后台。 |
+| 长任务立即转后台 | `run --wait-ms 0` | 返回任务 ID 和日志路径。 |
+| 长时间运行时提醒一次 | `run --notify-timeout 1800` | 转后台 30 分钟后若仍在运行，提醒一次，任务继续执行。 |
+| 并行执行多个任务 | `batch --wake-mode all` | 默认等全部结束后汇总成功和失败。`each` 逐项通知，`none` 静默执行。 |
+| 委托子 Agent 审查代码 | `agent --role ... --prompt ...` | 独立的 `codex exec` 进程返回报告摘要和完整报告路径。 |
+| 常驻开发服务器 | `run --daemon` | 立即转后台，关闭完成通知。 |
+| 静默记录任务 | `run --no-wake` | 通过任务 ID 在本地查看结果。 |
 
-### Parallel tests, one wakeup
+### 并行跑两组测试，汇总唤醒一次
 
-Run these two independent suites from the repository root in Bash. Each worker gets its own log. With the default `all` policy, the first worker can finish while the main conversation stays idle.
+在仓库根目录用 Bash 运行。两组测试各自保存日志，全部结束后统一汇报。
 
 ```bash
 codex-async batch --name regression --wake-mode all --spec - <<'JSON'
@@ -96,22 +101,24 @@ codex-async batch --name regression --wake-mode all --spec - <<'JSON'
 JSON
 ```
 
-### Training and review
+### 后台训练和代码审查
 
-Adapt the training command to your project. For a workflow with dependencies, ask Codex to verify the checkpoint before it starts evaluation. The plan can keep the same step open across failed attempts and retries.
+把 `python3 train.py` 换成你项目的训练命令。如果一小时后训练还在运行，Codex 会收到一次提醒。
 
 ```bash
 codex-async run --wait-ms 0 --notify-timeout 3600 --name train -- python3 train.py
 ```
+
+需要独立审查时，可以把任务交给只读子 Agent。
 
 ```bash
 codex-async agent --role "Code reviewer" --sandbox read-only \
   --prompt "Review the current changes for race conditions and summarize the findings."
 ```
 
-## Inspect and control jobs
+## 查看和控制任务
 
-Replace `TASK_ID` and `BATCH_ID` with the IDs printed at launch.
+把 `TASK_ID` 和 `BATCH_ID` 替换成启动时返回的任务或批次 ID。下面每条命令都可以单独使用。
 
 ```bash
 codex-async list --running
@@ -124,50 +131,52 @@ codex-async kill TASK_ID
 codex-async kill-batch BATCH_ID
 ```
 
-**Use `--no-consume` to keep a pending wakeup.** By default, `status` and `logs` mark a finished result as read and suppress its pending notification. `steps` preserves notifications. Cancellation suppresses pending delivery before signaling the process tree.
+**想保留完成通知，查看日志时就加 `--no-consume`。** 默认情况下，`status` 和 `logs` 会把已完成的结果标为已读，取消尚未发出的通知。`steps` 会保留通知。取消任务时，程序先阻止待发通知，再向进程树发送终止信号。
 
-## How it works
+## 工作原理
 
 ```mermaid
 sequenceDiagram
-    participant C as Codex conversation
-    participant S as Local supervisor
-    participant W as Worker
-    C->>S: Submit work with thread ID
-    S->>W: Start process and capture logs
-    alt Finishes within the wait window
-        W-->>S: Exit
-        S-->>C: Return result inline
-    else Continues in the background
-        S-->>C: Return task ID and log path
-        Note over C: End the turn or continue independent work
-        W-->>S: Exit
-        S->>S: Save result and pending event together
-        S-->>C: Deliver result to the original thread
+    participant C as Codex 原对话
+    participant S as 本地监督进程
+    participant W as 工作进程
+    C->>S: 提交任务和对话 ID
+    S->>W: 启动进程并记录日志
+    alt 在等待窗口内完成
+        W-->>S: 进程退出
+        S-->>C: 在当前回合返回结果
+    else 任务转入后台
+        S-->>C: 返回任务 ID 和日志路径
+        Note over C: 结束当前回合或继续独立工作
+        W-->>S: 进程退出
+        S->>S: 同时保存结果和待发事件
+        S-->>C: 将结果送回原对话
     end
-    C->>C: Verify outcome and advance the plan
+    C->>C: 验收结果并推进计划
 ```
 
-The [supervisor](codex_async/supervisor.py) waits for process exit through the operating system. Local IPC handles startup, stdin, cancellation, and the handoff from synchronous to background execution. The [SQLite store](codex_async/store.py) records results and pending events in a single transaction. A per-thread delivery lock lets the [dispatcher](codex_async/wakeup.py) combine nearby completions.
+[监督进程](codex_async/supervisor.py) 调用操作系统的等待接口，进程退出时才返回。本地进程间通信负责启动、标准输入、取消和后台交接。[SQLite 存储层](codex_async/store.py) 在同一个事务里记录结果和待发事件。[分发器](codex_async/wakeup.py) 按对话协调投递，把相近时间完成的任务合并汇报。
 
-The [native client](codex_async/app_server.py) sends `turn/start.toolOutput` through `codex app-server proxy`. An idle thread can resume, and an active turn can receive the queued result. Set `CODEX_ASYNC_TRANSPORT` to `native` or `queue` to select a transport explicitly. The default `auto` falls back to `codex queue --resume` when the native service is unavailable or rejects a request. [Codex App Server reference](https://learn.chatgpt.com/docs/app-server)
+[原生客户端](codex_async/app_server.py) 通过 `codex app-server proxy` 调用 `turn/start.toolOutput`，将结果作为工具输出送回对话。空闲对话会被唤醒，正在执行的回合会收到排队的结果。[Codex App Server 文档](https://learn.chatgpt.com/docs/app-server)
 
-### Conversation plans
+`CODEX_ASYNC_TRANSPORT` 默认为 `auto`。原生服务不可用或明确拒绝请求时，会回退到 `codex queue --resume`。也可以设为 `native` 或 `queue` 来指定投递方式。
 
-The [skill](codex_async/skill_template/SKILL.md) records a plan for multi-stage work. It uses the host’s plan tool when available and otherwise shows a checklist in chat. Job completion and plan acceptance are separate events. For example, a training command can exit successfully while its checkpoint still needs verification.
+### 对话计划
 
-| Plan state | Meaning |
+[Codex 技能](codex_async/skill_template/SKILL.md) 会为多阶段任务记录计划。客户端提供原生计划工具时优先使用它，其他情况下在对话里显示清单。一次训练可以经历多次重试。即使进程正常退出，Codex 也要检查 checkpoint 后才把这一步标为完成。
+
+| 计划状态 | 含义 |
 | --- | --- |
-| `in_progress` | The agent is working on the current revision. |
-| `waiting_for_tasks` | One or more linked tasks are active. |
-| `waiting_for_subagents` | All remaining workers are subagents. |
-| `ready_for_review` | Results are ready for the agent to inspect. |
-| `fully_idle` | The agent has marked every step done. |
+| `in_progress` | 正在执行当前版本的计划。 |
+| `waiting_for_tasks` | 仍有关联任务在运行。 |
+| `waiting_for_subagents` | 剩余工作都在等子 Agent 完成。 |
+| `ready_for_review` | 结果已返回，等待 Codex 验收。 |
+| `fully_idle` | 所有步骤都已标为完成。 |
 
 <details>
-<summary>Record a plan manually and inspect its history</summary>
+<summary>手动记录计划和查看历史</summary>
 
-Run these commands in the same Codex thread. Start a new plan before launching a job.
+在同一个 Codex 对话的 Bash 环境里，先创建计划，再启动任务。
 
 ```bash
 codex-async update-steps --new <<'JSON'
@@ -179,7 +188,7 @@ JSON
 codex-async run --wait-ms 0 --name tests -- python3 -m unittest discover -s tests
 ```
 
-After checking the result, submit the full updated plan. Use the revision printed when you created the plan. For example, `r1` becomes `--after 1`.
+确认测试结束后，提交整份更新后的计划。用创建计划时返回的版本号替换示例中的数字。比如输出是 `r1`，就用 `--after 1`。
 
 ```bash
 codex-async update-steps --after 1 <<'JSON'
@@ -191,61 +200,34 @@ JSON
 codex-async steps --history --json
 ```
 
-`--after` rejects stale updates. Each task retains its original plan revision, so late results from a previous objective remain identifiable. Use `codex-async steps --history` to review attempts and delivery receipts.
+`--after` 会拒绝基于过期版本的更新。每个任务都保留提交时的计划版本，方便识别迟到的结果。`codex-async steps` 查看当前计划，`codex-async steps --history` 查看历次尝试和投递回执。
 
 </details>
 
-## Troubleshooting
+## 常见问题
 
-| Symptom | What to check |
+| 遇到的问题 | 处理方法 |
 | --- | --- |
-| The launcher is missing | Run `codex-async doctor` after adding `~/.local/bin` to the shell’s `PATH`. On Windows the launcher is `%USERPROFILE%\.local\bin\codex-async.cmd`. |
-| The job ran but the chat stayed idle | Run `codex-async doctor` inside the target Codex session. Check the thread ID, skill, and daemon on that host. For a standalone CLI setup, start the daemon with `codex app-server daemon start`. |
-| A session or supervisor stopped unexpectedly | Run `codex-async steps --history`, then `codex-async recover` in the original thread. Recovery retries pending or failed deliveries and leaves the original command alone. |
-| A receipt shows `queued_only` | The CLI queued the message and reported a resume warning. Reopen the target thread. |
-| A receipt shows `uncertain` | The sender lost the acknowledgement. Check the thread before taking further action. Recovery skips automatic replay for these events. |
+| 找不到 `codex-async` | 把 `~/.local/bin` 加入 `PATH` 后运行 `codex-async doctor`。Windows 启动脚本位于 `%USERPROFILE%\.local\bin\codex-async.cmd`。 |
+| 任务完成了，对话还没继续 | 让 Codex 在目标对话里运行 `codex-async doctor`，检查线程 ID、技能和本机服务。单独使用 CLI 时，可用 `codex app-server daemon start` 启动服务。 |
+| 会话或监督进程意外中断 | 在原对话里先运行 `codex-async steps --history`，再运行 `codex-async recover`。恢复操作只补投待发送或明确失败的事件，避免重跑原命令。 |
+| 回执显示 `queued_only` | 消息已入队，但 CLI 唤醒对话时有警告。重新打开目标对话。 |
+| 回执显示 `uncertain` | 发送端丢失了确认信息。先检查原对话是否已收到结果。恢复操作会跳过这类事件，避免重复投递。 |
 
-By default, task logs and SQLite history live under `$CODEX_HOME/codex-async`, usually `~/.codex/codex-async`. Use the same state directory when launching and inspecting a task.
+任务日志和 SQLite 历史记录默认保存在 `$CODEX_HOME/codex-async`，通常是 `~/.codex/codex-async`。启动和查看任务时请使用同一个状态目录。
 
-## 中文指南
+## 运行测试
 
-`codex-async` 让 Codex 在长任务运行时结束当前回合。后台进程负责等待，任务结束后把退出码、耗时、日志摘要和文件路径送回原对话。你可以继续聊天，也可以让 Codex 等结果回来再做下一步。
-
-**安装**　需要 Python 3.10+ 和已登录的 Codex CLI。桌面端连接 WSL 时，在对应的 WSL 发行版里安装。
-
-```bash
-git clone https://github.com/Solost475/codex-async.git
-cd codex-async
-python3 install.py
-codex-async doctor
-```
-
-Windows 用户可在 PowerShell 里运行 `python install.py`。加上 `--wsl` 会同时安装到 Windows 和默认 WSL 发行版。
-
-**在 Codex 里试一次**　打开这个仓库，把下面这句话发给 Codex。
-
-> 用 $codex-async 在后台并行跑运行时测试和 CLI 测试。启动后结束当前回合，两组都完成时汇总唤醒一次。检查失败原因和测试数量，更新进度清单。
-
-训练场景可以这样描述。
-
-> 用 $codex-async 按已确认的配置后台训练。运行一小时还没结束时提醒我一次。训练完成后先检查 checkpoint，确认能加载再启动评测，最后汇总结果。
-
-- **看进度**　`codex-async steps` 查看当前计划，`codex-async steps --history` 查看每次尝试和投递回执。
-- **保留通知**　查看日志时用 `codex-async logs TASK_ID --tail 40 --no-consume`。直接查看已完成任务的 `status` 或 `logs` 会消费待发通知。
-- **排查唤醒**　在原对话里运行 `codex-async doctor`，核对线程 ID 和服务状态。中断后用 `codex-async recover` 补发待投递或明确失败的事件。回执为 `uncertain` 时，先检查原对话是否已经收到结果。
-
-## Run the tests
-
-The test suite uses a fake Codex CLI and simulated App Server responses. Run it from the repository root.
+测试套件使用模拟的 Codex CLI 和 App Server 响应。在仓库根目录执行以下命令。
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-## Uninstall
+## 卸载
 
-For installations made with `install.py`, run `python3 install.py --uninstall` to keep logs and history. Add `--purge` to delete the local state as well.
+通过 `install.py` 安装的用户可以运行 `python3 install.py --uninstall`，保留日志和历史记录。加上 `--purge` 会一并删除本地状态。
 
-## License
+## 许可证
 
 [MIT](LICENSE)
