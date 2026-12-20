@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from . import app_server
+from . import app_server, login
 from .paths import (
     build_codex_argv,
     format_duration,
@@ -76,6 +76,20 @@ def _format_single_task_event(store: TaskStore, ev: dict[str, Any]) -> str:
 
     dur = format_duration(_task_duration(task))
     label = task.get("role") or task.get("name") or task["task_id"]
+
+    if task["kind"] == "login":
+        if task["status"] == "completed" and task["exit_code"] == 0:
+            action = (
+                "In the original browser tab, continue only the outstanding authorized step. "
+                "Keep any required confirmations with the user."
+            )
+        else:
+            action = "Keep the login step open. Ask for a manual handoff if it is still needed."
+        return "\n".join([
+            f"[codex-async wakeup] Browser login wait {task['task_id']} ({dur}).",
+            login.outcome(task["exit_code"]),
+            action,
+        ])
 
     if ev["event_type"] == "task_timeout":
         tail = read_bounded_log(Path(task["log_path"]), tail_lines=12, max_chars=900)["text"].strip()

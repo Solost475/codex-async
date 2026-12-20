@@ -96,6 +96,7 @@ codex-async doctor
 | Get one progress reminder | `run --notify-timeout 1800` | If the job is still running 30 minutes after handoff, Codex gets one reminder. The job keeps running. |
 | Run independent jobs | `batch --wake-mode all` | By default, one summary covers all successes and failures. Choose `each` for individual results or `none` for silent execution. |
 | Delegate a code review | `agent --role ... --prompt ...` | A separate `codex exec` process returns a report excerpt and the full report path. |
+| Continue after sign-in | `wait-login` | The original thread wakes to verify the session when the target page and controls appear. |
 | Keep a dev server running | `run --daemon` | The server detaches immediately with completion notifications disabled. |
 | Record a job silently | `run --no-wake` | Inspect the result locally by task ID. |
 
@@ -126,6 +127,22 @@ For an independent review, delegate the work to a read-only subagent.
 codex-async agent --role "Code reviewer" --sandbox read-only \
   --prompt "Review the current changes for race conditions and summarize the findings."
 ```
+
+### Wait for browser sign-in
+
+On a Windows desktop, Codex can hand Chrome or Edge over to you for sign-in. Sign in on the original tab. Codex automatically returns to verify the account and page before continuing the authorized work.
+
+> Open the resource manager. If I need to sign in, use $codex-async to wait, then continue checking the resource list.
+
+Start the observer with the login tab selected. Substitute the actual login origin, destination and control name.
+
+```powershell
+codex-async wait-login --login-origin https://login.example.org --url https://console.example.org/resources --marker "Manage resources"
+```
+
+- Chrome is the default. For Edge add `--browser msedge`. Omit `--login-origin` for same-origin sign-in. Supply only the scheme, host and path.
+- `--marker` is the exact accessible name of a visible control unique to the signed-in view. Repeat it to require all markers. The observer listens to Windows UI Automation events for the original window and tab. Enter credentials directly in the browser.
+- The default limit is 15 minutes. Set `--timeout` in seconds. A timeout prompts a recheck. Sign-in only triggers verification. Separate confirmations for transactions or data deletion remain with you.
 
 ## Inspect and control jobs
 
@@ -163,6 +180,7 @@ The [Codex skill](codex_async/skill_template/SKILL.md) records a plan for multi-
 | `in_progress` | The agent is working on the current revision. |
 | `waiting_for_tasks` | One or more linked tasks are active. |
 | `waiting_for_subagents` | All remaining workers are subagents. |
+| `waiting_for_login` | Waiting for browser sign-in. |
 | `ready_for_review` | Results are ready for Codex to inspect. |
 | `fully_idle` | The agent has marked every step done. |
 

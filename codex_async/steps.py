@@ -128,7 +128,9 @@ def read_plan(
         steps = json.loads(current["steps_json"])
         completed = sum(s["status"] == "done" for s in steps)
         active = [t for t in jobs if t["status"] in ("starting", "running")]
-        if active:
+        if active and all(t["kind"] == "login" for t in active):
+            state = "waiting_for_login"
+        elif active:
             state = (
                 "waiting_for_subagents"
                 if all(t["kind"] == "agent" for t in active)

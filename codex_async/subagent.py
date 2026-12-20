@@ -125,6 +125,7 @@ def create_and_launch_cmd_task(
     notify_timeout_sec: Optional[int] = None,
     batch_id: Optional[str] = None,
     start_now: bool = True,
+    kind: str = "cmd",
 ) -> dict[str, Any]:
     task_id = generate_id("t")
     task_dir = state_dir / "tasks" / task_id
@@ -137,7 +138,7 @@ def create_and_launch_cmd_task(
     task = store.create_task(
         task_id=task_id,
         batch_id=batch_id,
-        kind="cmd",
+        kind=kind,
         name=name,
         command=command,
         shell_mode=shell_mode,

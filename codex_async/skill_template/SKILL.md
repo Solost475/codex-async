@@ -1,6 +1,6 @@
 ---
 name: codex-async
-description: Run long-running commands, experiments, daemons, or background subagents asynchronously via `codex-async` with event-driven reactive wakeup, eliminating polling and idle token waste. Use whenever a command may take more than ~60 seconds, has uncertain duration (builds, tests, ML/RL training, evaluations, downloads), needs to stay alive as a dev server/watcher, or benefits from parallel subagent/experiment fan-out with automatic aggregated wakeup.
+description: Use codex-async for long-running commands, builds, tests, training, evaluations, downloads, dev servers, parallel jobs, and browser sign-in handoffs. Suspend while waiting for a user to log in and resume the original conversation on a verified page signal or a task event.
 metadata:
   short-description: Suspend and resume multistep tasks and subagents in the same Codex thread
 ---
@@ -26,6 +26,16 @@ JSON
 - Use `--new` once per independent objective. On every meaningful change, submit the complete array with `codex-async update-steps --after REVISION`. Use the latest returned revision number. For a stale result, read `codex-async steps --json` once and reconcile with the user's latest request.
 - Show progress in the chat. If the host exposes `update_plan`, mirror each title as `step`, map `done` to `completed`, and keep `pending` and `in_progress`. Otherwise show the short `N/M steps` checklist in the handoff and final response. Keep long histories on disk.
 - Jobs inherit the current thread's in-progress plan. Launch independent work together when authorized. Launch dependent work only after checking the prerequisite output. Use `batch --wake-mode all` for a single completion event across workers.
+
+## When the user needs to sign in
+
+On a Windows desktop with Chrome or Edge, prefer an event-driven handoff when the user can sign in on the same tab. The host must permit passive browser observation. Run on the host that owns the thread. If delivery availability is unclear, check `codex-async doctor` once.
+
+1. Identify the login origin, expected landing URL and a visible, enabled control unique to the signed-in view. Use stable, non-personal accessible names. Strip redirect queries and fragments. Keep credentials, codes, account identifiers and browser data out of commands and chat.
+2. While the login tab is selected, arm `codex-async wait-login --login-origin https://login.example.org --url https://console.example.org/resources --marker "Manage resources"` with the actual values. Use `--browser msedge` for Edge. Repeat `--marker` to require multiple controls.
+3. On an armed background result, finish the browser's normal handoff to the user, ask them to sign in on that tab, and end the turn. The observer sends one event. An inline success goes straight to verification. If the host, tab, marker, or delivery channel is unavailable, explain that a manual reply is needed.
+4. On a ready signal, recheck the original tab, intended account, session and latest request with the normal browser tool. Resume only the outstanding authorized action. Leave separate approvals, such as data backup declarations or transaction confirmations, to the user. A timeout, closed window or failed check keeps the login step open.
+5. If the user replies or changes direction first, cancel a pending observer with `codex-async kill TASK_ID`. Reconcile any late result with completed work to avoid repeating an action.
 
 ## Wait and resume
 

@@ -305,6 +305,14 @@ class TaskStore:
             wakeup_status = "pending"
 
         with self.transaction() as conn:
+            if kind == "login" and thread_id:
+                active = conn.execute(
+                    "SELECT task_id FROM tasks WHERE thread_id=? AND kind='login' "
+                    "AND status IN ('starting','running') AND cancel_requested=0",
+                    (thread_id,),
+                ).fetchone()
+                if active:
+                    raise ValueError(f"Login wait {active['task_id']} is already active for this thread.")
             conn.execute(
                 """
                 INSERT INTO tasks (

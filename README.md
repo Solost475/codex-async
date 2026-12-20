@@ -96,6 +96,7 @@ codex-async doctor
 | 长时间运行时提醒一次 | `run --notify-timeout 1800` | 转后台 30 分钟后若仍在运行，提醒一次，任务继续执行。 |
 | 并行执行多个任务 | `batch --wake-mode all` | 默认等全部结束后汇总成功和失败。`each` 逐项通知，`none` 静默执行。 |
 | 委托子 Agent 审查代码 | `agent --role ... --prompt ...` | 独立的 `codex exec` 进程返回报告摘要和完整报告路径。 |
+| 等你登录后继续 | `wait-login` | 目标页面和指定控件出现后，唤醒原对话核对登录状态。 |
 | 常驻开发服务器 | `run --daemon` | 立即转后台，关闭完成通知。 |
 | 静默记录任务 | `run --no-wake` | 通过任务 ID 在本地查看结果。 |
 
@@ -126,6 +127,22 @@ codex-async run --wait-ms 0 --notify-timeout 3600 --name train -- python3 train.
 codex-async agent --role "Code reviewer" --sandbox read-only \
   --prompt "Review the current changes for race conditions and summarize the findings."
 ```
+
+### 等待浏览器登录
+
+在 Windows 桌面上，Codex 可以把 Chrome 或 Edge 交给你登录。你在原标签页完成登录后，Codex 会自动回来核对账号和页面，再继续已授权的工作。
+
+> 打开资源管理页。如果需要我登录，请用 $codex-async 等待，登录后继续检查资源列表。
+
+在登录页处于选中状态时启动监听。把示例中的登录站点、目标地址和控件名换成实际值。
+
+```powershell
+codex-async wait-login --login-origin https://login.example.org --url https://console.example.org/resources --marker "Manage resources"
+```
+
+- 默认使用 Chrome，Edge 加 `--browser msedge`。登录页和目标页同源时可省略 `--login-origin`。地址只填协议、主机和路径。
+- `--marker` 是登录后才会出现的可见控件的确切无障碍名称。重复指定时须全部匹配。监听器通过 Windows UI Automation 接收事件，绑定原窗口和标签页。登录信息由你在浏览器中输入。
+- 默认等待 15 分钟，可用 `--timeout` 指定秒数。超时会提示重新核对。登录成功只触发状态检查，交易或数据删除等额外确认仍由你完成。
 
 ## 查看和控制任务
 
@@ -163,6 +180,7 @@ codex-async kill-batch BATCH_ID
 | `in_progress` | 正在执行当前版本的计划。 |
 | `waiting_for_tasks` | 仍有关联任务在运行。 |
 | `waiting_for_subagents` | 剩余工作都在等子 Agent 完成。 |
+| `waiting_for_login` | 正在等用户完成浏览器登录。 |
 | `ready_for_review` | 结果已返回，等待 Codex 验收。 |
 | `fully_idle` | 所有步骤都已标为完成。 |
 

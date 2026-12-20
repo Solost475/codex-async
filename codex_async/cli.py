@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import __version__
+from . import __version__, login
 from .paths import (
     format_duration,
     get_codex_home,
@@ -102,6 +102,21 @@ def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int
         print("Error: provide a command after `--` or via `--shell`.", file=sys.stderr)
         return 2
 
+    return _submit(args, store, state_dir, command, shell_mode, default_name)
+
+
+def _cmd_wait_login(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    config = login.settings(args)
+    login.command()  # Fail before creating a task on unsupported hosts.
+    if not args.no_wake and not _resolve_thread_id(args.thread):
+        raise ValueError("wait-login needs a Codex thread. Use --thread or --no-wake.")
+    return _submit(args, store, state_dir, ["wait-login"], False, args.name, config)
+
+
+def _submit(
+    args: argparse.Namespace, store: TaskStore, state_dir: Path, command: str | list[str],
+    shell_mode: bool, default_name: str, login_config: dict[str, Any] | None = None,
+) -> int:
     is_daemon = bool(args.daemon)
     wait_ms = 0 if is_daemon else max(0, int(args.wait_ms))
     thread_id = _resolve_thread_id(args.thread)
@@ -119,7 +134,8 @@ def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int
         codex_home=args.codex_home,
         codex_bin=args.codex_bin,
         is_daemon=is_daemon,
-        sync_active=(wait_ms > 0),
+        kind="login" if login_config else "cmd",
+        sync_active=(wait_ms > 0 or login_config is not None),
         wakeup_enabled=wakeup_enabled,
         notify_timeout_sec=args.notify_timeout,
         batch_id=args.batch,
@@ -131,6 +147,8 @@ def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int
     deadline = time.monotonic() + wait_ms / 1000
 
     def handoff(request: dict[str, Any]) -> dict[str, Any]:
+        if request["action"] == "login_setup" and login_config:
+            return {"ok": True, "settings": login_config}
         if request["action"] == "finished":
             store.claim_sync_completion(task_id)
             finished.set()
@@ -148,8 +166,14 @@ def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int
         raise
     try:
         launch_supervisor_for_task(store, state_dir, task)
-        if wait_ms:
-            finished.wait(max(0.0, deadline - time.monotonic()))
+        if login_config or wait_ms:
+            if login_config:
+                # Return only after the observer binds, or return its immediate result.
+                if not ready.wait(15.0):
+                    _kill_one_task(store, task_id, grace_sec=0, force=True)
+                    raise RuntimeError("Login observer setup timed out. Check the browser manually.")
+            else:
+                finished.wait(max(0.0, deadline - time.monotonic()))
             if not store.release_to_async(task_id):
                 claimed = store.claim_sync_completion(task_id)
                 if claimed:
@@ -191,6 +215,10 @@ def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int
         f"cwd: {cur['cwd']}",
         f"log_path: {cur['log_path']}",
     ]
+    if login_config:
+        payload["kind"] = "login"
+        payload["timeout_sec"] = login_config["timeout"]
+        lines.append(f"Waiting for sign-in on the selected tab (timeout {login_config['timeout']}s).")
     _attach_plan(store, payload, lines)
     if cur["notify_timeout_sec"]:
         lines.append(f"notify_timeout_sec: {cur['notify_timeout_sec']}")
@@ -754,6 +782,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = p.add_subparsers(dest="subcommand", required=True)
 
+    login.add_parser(sub)
+
     # run
     pr = sub.add_parser("run", help="Run a command with sync-to-async window and reactive wakeup")
     pr.add_argument("--wait-ms", type=int, default=3000, help="Sync wait window in ms before backgrounding (default: 3000; 0=immediate async)")
@@ -887,6 +917,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     dispatch = {
         "run": _cmd_run,
+        "wait-login": _cmd_wait_login,
         "agent": _cmd_agent,
         "batch": _cmd_batch,
         "list": _cmd_list,

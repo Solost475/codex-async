@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from . import login
 from .paths import get_db_path, is_windows
 from .proc import (
     CREATE_NEW_PROCESS_GROUP,
@@ -71,6 +72,7 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
     task = store.get_task(task_id)
     if not task:
         return 2
+    login_wait = task["kind"] == "login"
 
     log_path = Path(task["log_path"])
     task_dir = log_path.parent
@@ -101,6 +103,8 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
 
     def handle_control(req: dict[str, Any]) -> dict[str, Any]:
         action = req.get("action")
+        if login_wait and action in ("send_input", "eof"):
+            return {"ok": False, "error": "Sign in directly in your browser."}
         if action == "ping":
             return {"ok": True, "pid": os.getpid(), "child_pid": proc.pid if proc else None}
         if action == "send_input":
@@ -154,7 +158,7 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
             control_server = ControlServer(task_dir, handle_control)
             ctrl_path = control_server.start()
 
-            command = json.loads(task["command_json"])
+            command = login.command() if login_wait else json.loads(task["command_json"])
             shell_mode = bool(task["shell_mode"])
             cwd = task["cwd"]
             env = _build_child_env(task)
@@ -164,7 +168,7 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
                 "env": env,
                 "stdin": subprocess.PIPE,
                 "stdout": subprocess.PIPE,
-                "stderr": subprocess.STDOUT,
+                "stderr": subprocess.DEVNULL if login_wait else subprocess.STDOUT,
             }
             if shell_mode:
                 popen_kwargs["shell"] = True
@@ -193,44 +197,48 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
                 control_path=str(ctrl_path),
             )
 
-            # For subagent tasks (or finite stdin prompt file), feed prompt & close stdin cleanly
-            if prompt_file and prompt_file.is_file() and proc.stdin is not None:
-                try:
-                    payload = prompt_file.read_bytes()
-                    with stdin_lock:
-                        proc.stdin.write(payload)
-                        proc.stdin.flush()
-                        proc.stdin.close()
-                except Exception as exc:
-                    _write_marker(log_f, log_lock, f"warning feeding prompt stdin: {exc}")
-
-            reader = threading.Thread(
-                target=_stream_pipe, args=(proc.stdout, log_f, log_lock), daemon=True
-            )
-            reader.start()
-
-            reply = send_control_request(handoff, {"action": "started"})
-            current = store.get_task(task_id)
-            if current and current["cancel_requested"]:
-                # Cancellation can race the initial registration of the control socket.
-                terminate_process_tree(proc.pid, pgid=child_pgid, force=True, job_obj=job_obj)
+            if login_wait:
+                exit_code = login.wait_for_page(proc, handoff)
+                _write_marker(log_f, log_lock, login.outcome(exit_code))
             else:
-                batch = store.get_batch(task["batch_id"]) if task["batch_id"] else None
-                timeout = task["notify_timeout_sec"]
-                reminders = task["wakeup_enabled"] or (batch and batch["wake_mode"] == "all")
-                if reminders and not task["is_daemon"] and timeout and timeout > 0:
-                    # The alert window begins after the synchronous command budget.
-                    remaining = max(0.0, reply.get("deadline", 0) - time.monotonic())
-                    schedule(task, remaining + timeout, batch=False)
-                if batch and batch["wake_mode"] != "none" and (batch["notify_timeout_sec"] or 0) > 0:
-                    schedule(batch, batch["created_at"] + batch["notify_timeout_sec"] - time.time(), batch=True)
+                # For subagent tasks, feed the prompt and close stdin.
+                if prompt_file and prompt_file.is_file() and proc.stdin is not None:
+                    try:
+                        payload = prompt_file.read_bytes()
+                        with stdin_lock:
+                            proc.stdin.write(payload)
+                            proc.stdin.flush()
+                            proc.stdin.close()
+                    except Exception as exc:
+                        _write_marker(log_f, log_lock, f"warning feeding prompt stdin: {exc}")
 
-            # A blocking OS wait leaves stdin, cancellation, and one-shot timers independent.
-            exit_code = proc.wait()
-            exited.set()
-            for timer in timers:
-                timer.cancel()
-            reader.join(timeout=5.0)
+                reader = threading.Thread(
+                    target=_stream_pipe, args=(proc.stdout, log_f, log_lock), daemon=True
+                )
+                reader.start()
+
+                reply = send_control_request(handoff, {"action": "started"})
+                current = store.get_task(task_id)
+                if current and current["cancel_requested"]:
+                    # Cancellation can race the initial registration of the control socket.
+                    terminate_process_tree(proc.pid, pgid=child_pgid, force=True, job_obj=job_obj)
+                else:
+                    batch = store.get_batch(task["batch_id"]) if task["batch_id"] else None
+                    timeout = task["notify_timeout_sec"]
+                    reminders = task["wakeup_enabled"] or (batch and batch["wake_mode"] == "all")
+                    if reminders and not task["is_daemon"] and timeout and timeout > 0:
+                        # The alert window begins after the synchronous command budget.
+                        remaining = max(0.0, reply.get("deadline", 0) - time.monotonic())
+                        schedule(task, remaining + timeout, batch=False)
+                    if batch and batch["wake_mode"] != "none" and (batch["notify_timeout_sec"] or 0) > 0:
+                        schedule(batch, batch["created_at"] + batch["notify_timeout_sec"] - time.time(), batch=True)
+
+                # A blocking OS wait leaves stdin, cancellation, and one-shot timers independent.
+                exit_code = proc.wait()
+                exited.set()
+                for timer in timers:
+                    timer.cancel()
+                reader.join(timeout=5.0)
         except Exception as exc:
             if proc is not None and proc.poll() is None:
                 terminate_process_tree(proc.pid, pgid=child_pgid, force=True, job_obj=job_obj)
