@@ -10,7 +10,7 @@ import stat
 import struct
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -44,7 +44,7 @@ def wait_for_exit(pid: int, timeout: int) -> bool:
             return bool(select.select([fd], [], [], timeout)[0])
         finally:
             os.close(fd)
-    with select.kqueue() as queue:
+    with closing(select.kqueue()) as queue:
         change = select.kevent(
             pid,
             filter=select.KQ_FILTER_PROC,
@@ -110,7 +110,7 @@ def _linux_changes(path: Path) -> Iterator[Callable[[float], bool]]:
 
 @contextmanager
 def _mac_changes(path: Path) -> Iterator[Callable[[float], bool]]:
-    with select.kqueue() as queue:
+    with closing(select.kqueue()) as queue:
         fds: list[int] = []
 
         def subscribe(target: Path) -> None:
