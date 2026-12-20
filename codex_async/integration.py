@@ -1,0 +1,112 @@
+"""Install the Codex skill and a small, reversible user-level handoff preference."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import tempfile
+from pathlib import Path
+
+SKILL = Path(__file__).parent / "skill_template" / "SKILL.md"
+START = b"<!-- codex-async:handoff -->"
+END = b"<!-- /codex-async:handoff -->"
+GUIDANCE = b"\n".join(
+    (
+        START,
+        b"Before asking the user to reply when a manual step is done, use the codex-async skill "
+        b"to watch for a reliable completion signal when available. Verify the result in the "
+        b"original conversation. Ask directly if the signal is unavailable or a decision or "
+        b"explicit approval is required.",
+        END,
+        b"",
+    )
+)
+
+
+def instructions_path(home: Path) -> Path:
+    override = home / "AGENTS.override.md"
+    if override.is_file() and override.read_bytes().strip():
+        return override
+    return home / "AGENTS.md"
+
+
+def _block(data: bytes) -> bytes:
+    # A file created by the installer starts with the block. For existing files
+    # include our own separator so uninstall restores even an empty file exactly.
+    newline = b"\r\n" if b"\r\n" in data else b"\n"
+    return GUIDANCE.replace(b"\n", newline)
+
+
+def guidance_installed(home: Path) -> bool:
+    path = instructions_path(home)
+    if not path.is_file():
+        return False
+    data = path.read_bytes()
+    return _block(data) in data
+
+
+def _set_guidance(path: Path, enabled: bool) -> None:
+    if path.is_symlink():
+        if enabled:
+            raise ValueError(f"Linked instruction file {path}. Use --no-guidance for skill-only setup.")
+        return
+    exists = path.exists()
+    data = path.read_bytes() if exists else b""
+    block = _block(data)
+    separator = b"\r\n\r\n" if b"\r\n" in data else b"\n\n"
+    if enabled:
+        if block in data:
+            return
+        if START in data or END in data:
+            raise ValueError(
+                f"Customized codex-async instructions in {path}. Review them before reinstalling."
+            )
+        replacement = data + (separator if exists else b"") + block
+    elif block in data:
+        if data == block:
+            path.unlink()
+            return
+        inserted = separator + block if separator + block in data else block
+        replacement = data.replace(inserted, b"", 1)
+    else:
+        return
+
+    # Stage next to the file for atomic replacement. Preserve user edits and mode.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        staged = Path(temp.name)
+    try:
+        staged.write_bytes(replacement)
+        if exists:
+            staged.chmod(stat.S_IMODE(path.stat().st_mode))
+        if path.exists() != exists or (exists and path.read_bytes() != data):
+            raise RuntimeError(f"Instructions changed during setup. Please retry: {path}")
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _remove_guidance(home: Path) -> None:
+    # The user may have switched override files since the original installation.
+    for filename in ("AGENTS.md", "AGENTS.override.md"):
+        _set_guidance(home / filename, False)
+
+
+def install_skill(home: Path, *, guidance: bool = True) -> Path:
+    dest = home / "skills" / "codex-async" / "SKILL.md"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(SKILL, dest)
+    if guidance:
+        _set_guidance(instructions_path(home), True)
+    else:
+        _remove_guidance(home)
+    return dest
+
+
+def uninstall_skill(home: Path) -> None:
+    _remove_guidance(home)
+    dest = home / "skills" / "codex-async" / "SKILL.md"
+    if dest.is_file() and not dest.is_symlink() and dest.read_bytes() == SKILL.read_bytes():
+        dest.unlink()
+        if not any(dest.parent.iterdir()):
+            dest.parent.rmdir()

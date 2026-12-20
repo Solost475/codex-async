@@ -17,11 +17,15 @@
 
 ```text
 Install codex-async from https://github.com/Solost475/codex-async
-Clone the repo and run install.py to install the CLI and Codex skill for my account.
-Run codex-async doctor to verify both and check whether automatic wakeups are ready.
+Clone the repo and run install.py to set up the CLI, skill and user-level handoff preference.
+Run codex-async doctor to check the skill, handoff_guidance and wakeup service.
 ```
 
 Requires Git, Python 3.10+, and a signed-in Codex CLI. Automatic wakeups require support for `codex app-server proxy` or `codex queue --resume`. You can also follow the [manual installation instructions](#manual-installation).
+
+**Install once for all your projects.** The default setup appends a removable handoff preference to your `$CODEX_HOME/AGENTS.md`, or to the active `AGENTS.override.md` if present. New Codex conversations receive guidance to look for a completion signal before asking you to reply “done.” Detection depends on the task, permissions and client capabilities. [Codex user instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
+
+For just the CLI and skill, add `--no-guidance` to `install.py` or `codex-async install-skill`. Existing users can reinstall the latest version and start a new chat. Run `codex-async doctor` and look for `True` in both `skill_installed` and `handoff_guidance`.
 
 ## Quick start
 
@@ -132,7 +136,7 @@ codex-async agent --role "Code reviewer" --sandbox read-only \
 
 ### Resume after a user action
 
-When a step needs your input, the skill looks for an observable completion signal. Try this prompt.
+When a step needs your input, the skill looks for an observable completion signal. With the default preference enabled, describe the task in a new chat in any project.
 
 > I'll export the data manually. When I save report.csv in this directory, check the columns and row count, then summarize the data.
 
@@ -260,6 +264,8 @@ python3 -m unittest discover -s tests -v
 ## Uninstall
 
 If you used `install.py`, run the command for your platform from the repository root. Logs and history are preserved by default. Add `--purge` to remove local state as well.
+
+Uninstall removes the unmodified preference block added by this project and preserves your existing instructions. For uv or pip installations, run `codex-async uninstall-skill` before removing the package.
 
 | Platform | Command |
 | --- | --- |

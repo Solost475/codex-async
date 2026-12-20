@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import __version__, handoff
+from . import __version__, handoff, integration
 from .paths import (
     format_duration,
     get_codex_home,
@@ -686,16 +686,16 @@ def _cmd_kill_batch(args: argparse.Namespace, store: TaskStore, state_dir: Path)
 
 def _cmd_install_skill(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
     codex_home = get_codex_home(args.codex_home)
-    src = Path(__file__).resolve().parent / "skill_template" / "SKILL.md"
-    if not src.is_file():
-        print(f"Error: bundled SKILL.md not found at {src}", file=sys.stderr)
-        return 1
-    dst_dir = codex_home / "skills" / "codex-async"
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    dst = dst_dir / "SKILL.md"
-    shutil.copy2(src, dst)
-    payload = {"ok": True, "installed_to": str(dst)}
-    _emit(payload, args.json, f"Installed Codex skill to: {dst}")
+    dst = integration.install_skill(codex_home, guidance=not args.no_guidance)
+    path = None if args.no_guidance else str(integration.instructions_path(codex_home))
+    payload = {"ok": True, "installed_to": str(dst), "guidance_path": path}
+    _emit(payload, args.json, f"Installed skill at {dst}\nDefault handoff guidance: {path or 'disabled'}")
+    return 0
+
+
+def _cmd_uninstall_skill(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    integration.uninstall_skill(get_codex_home(args.codex_home))
+    _emit({"ok": True}, args.json, "Removed unmodified codex-async skill and handoff guidance.")
     return 0
 
 
@@ -739,6 +739,8 @@ def _cmd_doctor(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> 
         "daemon_error": daemon["error"],
         "skill_installed": skill_path.is_file(),
         "skill_path": str(skill_path),
+        "handoff_guidance": integration.guidance_installed(codex_home),
+        "guidance_path": str(integration.instructions_path(codex_home)),
         "cli_on_path": shutil.which("codex-async"),
         "recent_wakeups": recent_wakeups,
     }
@@ -763,6 +765,7 @@ def _cmd_doctor(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> 
         [
             f"- CODEX_THREAD_ID: {info['codex_thread_id_env'] or '(unset outside a Codex turn)'}",
             f"- skill_installed: {info['skill_installed']} ({info['skill_path']})",
+            f"- handoff_guidance: {info['handoff_guidance']} ({info['guidance_path']})",
             f"- cli_on_path:     {info['cli_on_path'] or 'NOT ON PATH'}",
             f"- recent_wakeups:  {len(recent_wakeups)}",
         ]
@@ -906,6 +909,9 @@ def build_parser() -> argparse.ArgumentParser:
     # install-skill
     pis = sub.add_parser("install-skill", help="Install the bundled Codex Skill into $CODEX_HOME/skills/codex-async")
     pis.add_argument("--json", action="store_true")
+    pis.add_argument("--no-guidance", action="store_true", help="Install only the skill and remove managed handoff guidance")
+    remove = sub.add_parser("uninstall-skill", help="Remove the installed skill and managed handoff guidance")
+    remove.add_argument("--json", action="store_true")
 
     return p
 
@@ -933,6 +939,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "kill-batch": _cmd_kill_batch,
         "doctor": _cmd_doctor,
         "install-skill": _cmd_install_skill,
+        "uninstall-skill": _cmd_uninstall_skill,
     }
     try:
         return dispatch[args.subcommand](args, store, state_dir)

@@ -17,11 +17,15 @@
 
 ```text
 请帮我安装 https://github.com/Solost475/codex-async
-克隆仓库，用 install.py 为当前用户安装命令行工具和 Codex 技能。
-安装后运行 codex-async doctor，确认命令和技能可用，并检查自动唤醒服务是否就绪。
+克隆仓库，用 install.py 安装命令行工具、Codex 技能和用户级自动交接偏好。
+运行 codex-async doctor，检查技能、handoff_guidance 和唤醒服务是否就绪。
 ```
 
 需要 Git、Python 3.10+ 和已登录的 Codex CLI。自动唤醒需要 CLI 支持 `codex app-server proxy` 或 `codex queue --resume`。也可以按平台[手动安装](#手动安装)。
+
+**安装一次，跨项目使用。** 默认安装会在当前用户的 `$CODEX_HOME/AGENTS.md` 追加一段可移除的交接偏好。如果有生效的 `AGENTS.override.md`，则写入该文件。在新对话里，Codex 会收到提示，在请你回复“好了”之前先尝试自动检测。是否能启动监听取决于任务、权限和客户端能力。[Codex 用户级指令](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
+
+只想安装工具和技能时，给 `install.py` 或 `codex-async install-skill` 加上 `--no-guidance`。老用户可用新版重新安装后开启新对话。运行 `codex-async doctor`，检查 `skill_installed` 和 `handoff_guidance` 是否均为 `True`。
 
 ## 快速上手
 
@@ -132,7 +136,7 @@ codex-async agent --role "Code reviewer" --sandbox read-only \
 
 ### 等你完成操作后继续
 
-当某一步需要你亲自操作时，技能会优先选择可核对的完成信号。你可以在对话里试试下面的请求。
+当某一步需要你亲自操作时，技能会优先选择可核对的完成信号。启用默认偏好后，在任意项目的新对话里直接描述任务即可。
 
 > 我要手动导出数据。等我把文件保存到当前目录的 report.csv 后，检查列名和行数，再生成摘要。
 
@@ -260,6 +264,8 @@ python3 -m unittest discover -s tests -v
 ## 卸载
 
 使用 `install.py` 安装后，在仓库根目录运行对应命令即可卸载。默认保留日志和历史记录，加上 `--purge` 会一并删除本地状态。
+
+卸载会移除本项目添加且未经修改的偏好段落，保留用户原有指令。通过 uv 或 pip 安装时，在卸载软件包前先运行 `codex-async uninstall-skill`。
 
 | 平台 | 命令 |
 | --- | --- |

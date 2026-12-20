@@ -11,9 +11,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from codex_async.integration import install_skill, instructions_path, uninstall_skill
+
 REPO_ROOT = Path(__file__).resolve().parent
 PKG_SRC = REPO_ROOT / "codex_async"
-SKILL_SRC = PKG_SRC / "skill_template" / "SKILL.md"
 
 
 def _is_windows() -> bool:
@@ -31,7 +32,7 @@ def _default_bin_dir() -> Path:
     return (Path.home() / ".local" / "bin").resolve()
 
 
-def _install_local(codex_home: Path, bin_dir: Path, python_exe: str) -> int:
+def _install_local(codex_home: Path, bin_dir: Path, python_exe: str, *, guidance: bool = True) -> int:
     app_root = codex_home / "codex-async" / "app"
     pkg_dst = app_root / "codex_async"
     if pkg_dst.exists():
@@ -66,14 +67,14 @@ def _install_local(codex_home: Path, bin_dir: Path, python_exe: str) -> int:
         sh_path.chmod(sh_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         launcher_desc = str(sh_path)
 
-    skill_dst_dir = codex_home / "skills" / "codex-async"
-    skill_dst_dir.mkdir(parents=True, exist_ok=True)
-    skill_dst = skill_dst_dir / "SKILL.md"
-    shutil.copy2(SKILL_SRC, skill_dst)
+    skill_dst = install_skill(codex_home, guidance=guidance)
 
     print(f"[codex-async] Installed package -> {pkg_dst}")
     print(f"[codex-async] Installed CLI     -> {launcher_desc}")
     print(f"[codex-async] Installed Skill   -> {skill_dst}")
+
+    if guidance:
+        print(f"[codex-async] Default handoff guidance for new sessions -> {instructions_path(codex_home)}")
 
     path_entries = [os.path.normcase(os.path.normpath(p)) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     if os.path.normcase(os.path.normpath(str(bin_dir))) not in path_entries:
@@ -93,16 +94,13 @@ def _install_local(codex_home: Path, bin_dir: Path, python_exe: str) -> int:
 
 def _uninstall_local(codex_home: Path, bin_dir: Path, purge: bool) -> int:
     app_root = codex_home / "codex-async" / "app"
-    skill_dir = codex_home / "skills" / "codex-async"
+    uninstall_skill(codex_home)
     launchers = [bin_dir / "codex-async.cmd", bin_dir / "codex-async"]
 
     for p in launchers:
         if p.exists():
             p.unlink()
             print(f"[codex-async] Removed launcher -> {p}")
-    if skill_dir.exists():
-        shutil.rmtree(skill_dir)
-        print(f"[codex-async] Removed skill    -> {skill_dir}")
     if app_root.exists():
         shutil.rmtree(app_root)
         print(f"[codex-async] Removed package  -> {app_root}")
@@ -129,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bin-dir", default=None, help="Directory for CLI launcher (default: ~/.local/bin)")
     parser.add_argument("--python", default=sys.executable, help="Python 3.10+ interpreter to bind into launcher")
     parser.add_argument("--uninstall", action="store_true", help="Uninstall codex-async")
+    parser.add_argument("--no-guidance", action="store_true", help="Install the CLI and skill without the user-level handoff preference")
     parser.add_argument("--purge", action="store_true", help="With --uninstall, also delete task history & logs")
     parser.add_argument("--wsl", action="store_true", help="On Windows, also run installer inside default WSL distro")
     parser.add_argument("--wsl-distro", default=None, help="Specific WSL distro name for --wsl")
@@ -144,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     rc = (
         _uninstall_local(codex_home, bin_dir, purge=args.purge)
         if args.uninstall
-        else _install_local(codex_home, bin_dir, python_exe=args.python)
+        else _install_local(codex_home, bin_dir, python_exe=args.python, guidance=not args.no_guidance)
     )
 
     if args.wsl and _is_windows():
@@ -159,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
             inner.append("--uninstall")
         if args.purge:
             inner.append("--purge")
+        if args.no_guidance:
+            inner.append("--no-guidance")
         inner_shell = " ".join(shlex.quote(part) for part in inner)
         wsl_cmd.extend(["-e", "bash", "-lc", inner_shell])
         print(f"\n[codex-async] Syncing into WSL: {inner_shell}", flush=True)
