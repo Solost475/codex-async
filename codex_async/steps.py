@@ -7,6 +7,7 @@ import sqlite3
 import time
 from typing import Any
 
+from .handoff import NAMES as WAIT_NAMES
 from .paths import sanitize_ansi
 from .store import TaskStore, generate_id
 
@@ -130,6 +131,8 @@ def read_plan(
         active = [t for t in jobs if t["status"] in ("starting", "running")]
         if active and all(t["kind"] == "login" for t in active):
             state = "waiting_for_login"
+        elif active and all(t["kind"] in WAIT_NAMES for t in active):
+            state = "waiting_for_user"
         elif active:
             state = (
                 "waiting_for_subagents"

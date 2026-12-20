@@ -9,6 +9,7 @@
 - 构建、测试或训练期间，Codex 可以结束当前回合，**省去轮询进度消耗的 token**。
 - **完整日志保存在本地**，对话里只显示退出码、耗时、摘要和日志路径。
 - 多个命令或子 Agent 可以并行运行，**全部结束后只唤醒一次**。
+- 需要你登录、保存文件或更改设置时，Codex 可以等到指定状态出现后自动继续，省去手动回复“好了”。
 
 ## 安装
 
@@ -97,6 +98,7 @@ codex-async doctor
 | 并行执行多个任务 | `batch --wake-mode all` | 默认等全部结束后汇总成功和失败。`each` 逐项通知，`none` 静默执行。 |
 | 委托子 Agent 审查代码 | `agent --role ... --prompt ...` | 独立的 `codex exec` 进程返回报告摘要和完整报告路径。 |
 | 等你登录后继续 | `wait-login` | 目标页面和指定控件出现后，唤醒原对话核对登录状态。 |
+| 等你完成其他操作 | `wait-for` | 监听文件、进程、网页或窗口的变化，满足条件后通知一次。 |
 | 常驻开发服务器 | `run --daemon` | 立即转后台，关闭完成通知。 |
 | 静默记录任务 | `run --no-wake` | 通过任务 ID 在本地查看结果。 |
 
@@ -127,6 +129,25 @@ codex-async run --wait-ms 0 --notify-timeout 3600 --name train -- python3 train.
 codex-async agent --role "Code reviewer" --sandbox read-only \
   --prompt "Review the current changes for race conditions and summarize the findings."
 ```
+
+### 等你完成操作后继续
+
+当某一步需要你亲自操作时，技能会优先选择可核对的完成信号。你可以在对话里试试下面的请求。
+
+> 我要手动导出数据。等我把文件保存到当前目录的 report.csv 后，检查列名和行数，再生成摘要。
+
+Codex 会先启动监听，再请你操作。文件保存后，原对话自动恢复并检查文件。旧文件、空文件和其他文件的变化都不会直接触发成功。
+
+| 操作 | 命令示例 | 触发条件 |
+| --- | --- | --- |
+| 保存或下载 | `codex-async wait-for --file report.csv` | 现有目录中的目标文件新建或更新，非空且短暂稳定。 |
+| 完成安装向导 | `codex-async wait-for --pid 1234` | 指定进程退出。Codex 随后检查安装结果。 |
+| 完成网页操作 | `codex-async wait-for --url https://example.org/app --marker "Saved"` | 原标签页进入目标地址，指定控件新出现或变为可用。跨站跳转时可加 `--from-origin`。 |
+| 更改桌面设置 | `codex-async wait-for --window 1234 --marker "Connected"` | 指定窗口中新出现可见且可用的控件。 |
+
+文件和进程监听支持 Linux、macOS 和 Windows。网页和窗口监听使用 Windows 桌面，浏览器支持 Chrome 和 Edge。将示例数字替换为实际进程 ID 或窗口句柄，控件使用准确的无障碍名称。
+
+每个对话同一时间只等待一次人工操作。默认等待 15 分钟，使用 `--timeout` 指定秒数，使用 `codex-async kill TASK_ID` 取消监听。信号只触发复核。缺少可靠信号或需要本人明确决定时，Codex 会直接询问。
 
 ### 等待浏览器登录
 
@@ -181,6 +202,7 @@ codex-async kill-batch BATCH_ID
 | `waiting_for_tasks` | 仍有关联任务在运行。 |
 | `waiting_for_subagents` | 剩余工作都在等子 Agent 完成。 |
 | `waiting_for_login` | 正在等用户完成浏览器登录。 |
+| `waiting_for_user` | 正在等人工操作对应的完成信号。 |
 | `ready_for_review` | 结果已返回，等待 Codex 验收。 |
 | `fully_idle` | 所有步骤都已标为完成。 |
 

@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from codex_async import cli, login
+from codex_async import cli, handoff
 from codex_async.paths import get_db_path
 from codex_async.steps import read_plan, update_steps
 from codex_async.store import TaskStore
@@ -39,7 +39,7 @@ class LoginTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.root = Path(root.name)
         self.store = TaskStore(get_db_path(self.root))
-        self.settings = login.settings(self.parser.parse_args(self.flags))
+        self.settings = handoff.settings(self.parser.parse_args(self.flags))
 
     def test_validate_destinations_and_timeout(self) -> None:
         self.assertEqual(self.settings["markers"], ["Private dashboard", "资源管理"])
@@ -54,7 +54,7 @@ class LoginTests(unittest.TestCase):
             ("--timeout", "999999"),
         ):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                login.settings(self.parser.parse_args([*self.flags, flag, value]))
+                handoff.settings(self.parser.parse_args([*self.flags, flag, value]))
 
     def _task(self, owner: str, task_id: str) -> None:
         self.store.create_task(
@@ -68,6 +68,27 @@ class LoginTests(unittest.TestCase):
             shell_mode=False,
             sync_active=False,
         )
+
+    def test_general_observers_require_an_unambiguous_target(self) -> None:
+        for flags in (
+            [],
+            ["--pid", "0"],
+            ["--pid", "22", "--file", "export.csv"],
+            ["--file", str(self.root)],
+            ["--window", "123"],
+            ["--marker", "Done"],
+            ["--url", "https://example.org/app?code=secret", "--marker", "Done"],
+            ["--from-origin", "https://example.org", "--window", "456", "--marker", "Done"],
+        ):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                handoff.settings(self.parser.parse_args(["wait-for", *flags]))
+
+        for target, value, kind in (
+            ("--url", "https://example.org/app", "page"),
+            ("--window", "7", "window"),
+        ):
+            options = self.parser.parse_args(["wait-for", target, value, "--marker", "Saved"])
+            self.assertEqual(handoff.settings(options)["kind"], kind)
 
     def test_one_wait_per_thread_and_no_success_on_timeout(self) -> None:
         update_steps(
@@ -107,11 +128,11 @@ class LoginTests(unittest.TestCase):
 
     def test_only_explicit_ready_signal_can_succeed(self) -> None:
         for output, rc, expected, calls in (
-            ("READY", 0, 0, ["login_setup"]),
-            ("WATCHING\nREADY", 0, 0, ["login_setup", "started"]),
-            ("WATCHING", 2, 2, ["login_setup", "started"]),
-            ("", 0, 6, ["login_setup"]),
-            ("READY", 6, 6, ["login_setup"]),
+            ("READY", 0, 0, []),
+            ("WATCHING\nREADY", 0, 0, ["started"]),
+            ("WATCHING", 2, 2, ["started"]),
+            ("", 0, 6, []),
+            ("READY", 6, 6, []),
         ):
             with self.subTest(output=output, rc=rc):
                 proc = subprocess.Popen(
@@ -129,11 +150,11 @@ class LoginTests(unittest.TestCase):
                 with (
                     proc,
                     mock.patch(
-                        "codex_async.login.send_control_request",
+                        "codex_async.handoff.send_control_request",
                         return_value={"ok": True, "settings": self.settings},
                     ) as control,
                 ):
-                    self.assertEqual(login.wait_for_page(proc, self.root), expected)
+                    self.assertEqual(handoff.wait_for_signal(proc, self.root, self.settings), expected)
                     self.assertEqual([call.args[1]["action"] for call in control.call_args_list], calls)
 
     @unittest.skipUnless(os.name == "nt", "Windows UI Automation")

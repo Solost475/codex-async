@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import __version__, login
+from . import __version__, handoff
 from .paths import (
     format_duration,
     get_codex_home,
@@ -105,17 +105,18 @@ def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int
     return _submit(args, store, state_dir, command, shell_mode, default_name)
 
 
-def _cmd_wait_login(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
-    config = login.settings(args)
-    login.command()  # Fail before creating a task on unsupported hosts.
+def _cmd_wait(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    config = handoff.settings(args)
+    handoff.command(config)  # Reject unsupported hosts before creating a task.
     if not args.no_wake and not _resolve_thread_id(args.thread):
-        raise ValueError("wait-login needs a Codex thread. Use --thread or --no-wake.")
-    return _submit(args, store, state_dir, ["wait-login"], False, args.name, config)
+        raise ValueError(f"{args.subcommand} needs a Codex thread. Use --thread or --no-wake.")
+    name = handoff.NAMES[config["kind"]]
+    return _submit(args, store, state_dir, [args.subcommand], False, name, config)
 
 
 def _submit(
     args: argparse.Namespace, store: TaskStore, state_dir: Path, command: str | list[str],
-    shell_mode: bool, default_name: str, login_config: dict[str, Any] | None = None,
+    shell_mode: bool, default_name: str, wait_config: dict[str, Any] | None = None,
 ) -> int:
     is_daemon = bool(args.daemon)
     wait_ms = 0 if is_daemon else max(0, int(args.wait_ms))
@@ -134,8 +135,8 @@ def _submit(
         codex_home=args.codex_home,
         codex_bin=args.codex_bin,
         is_daemon=is_daemon,
-        kind="login" if login_config else "cmd",
-        sync_active=(wait_ms > 0 or login_config is not None),
+        kind=wait_config["kind"] if wait_config else "cmd",
+        sync_active=(wait_ms > 0 or wait_config is not None),
         wakeup_enabled=wakeup_enabled,
         notify_timeout_sec=args.notify_timeout,
         batch_id=args.batch,
@@ -146,9 +147,9 @@ def _submit(
     finished = threading.Event()
     deadline = time.monotonic() + wait_ms / 1000
 
-    def handoff(request: dict[str, Any]) -> dict[str, Any]:
-        if request["action"] == "login_setup" and login_config:
-            return {"ok": True, "settings": login_config}
+    def on_handoff(request: dict[str, Any]) -> dict[str, Any]:
+        if request["action"] == "wait_setup" and wait_config:
+            return {"ok": True, "settings": wait_config}
         if request["action"] == "finished":
             store.claim_sync_completion(task_id)
             finished.set()
@@ -157,7 +158,7 @@ def _submit(
 
     # The supervisor signals readiness and exit over local IPC. SQLite arbitrates
     # completion exactly on the boundary between synchronous and detached delivery.
-    listener = ControlServer(Path(task["log_path"]).parent, handoff, name="handoff")
+    listener = ControlServer(Path(task["log_path"]).parent, on_handoff, name="handoff")
     try:
         listener.start()
     except OSError as exc:
@@ -166,12 +167,12 @@ def _submit(
         raise
     try:
         launch_supervisor_for_task(store, state_dir, task)
-        if login_config or wait_ms:
-            if login_config:
+        if wait_config or wait_ms:
+            if wait_config:
                 # Return only after the observer binds, or return its immediate result.
                 if not ready.wait(15.0):
                     _kill_one_task(store, task_id, grace_sec=0, force=True)
-                    raise RuntimeError("Login observer setup timed out. Check the browser manually.")
+                    raise RuntimeError("Observer setup timed out. Check the target manually.")
             else:
                 finished.wait(max(0.0, deadline - time.monotonic()))
             if not store.release_to_async(task_id):
@@ -215,10 +216,10 @@ def _submit(
         f"cwd: {cur['cwd']}",
         f"log_path: {cur['log_path']}",
     ]
-    if login_config:
-        payload["kind"] = "login"
-        payload["timeout_sec"] = login_config["timeout"]
-        lines.append(f"Waiting for sign-in on the selected tab (timeout {login_config['timeout']}s).")
+    if wait_config:
+        payload["kind"] = wait_config["kind"]
+        payload["timeout_sec"] = wait_config["timeout"]
+        lines.append(f"Waiting for the requested signal (timeout {wait_config['timeout']}s).")
     _attach_plan(store, payload, lines)
     if cur["notify_timeout_sec"]:
         lines.append(f"notify_timeout_sec: {cur['notify_timeout_sec']}")
@@ -782,7 +783,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = p.add_subparsers(dest="subcommand", required=True)
 
-    login.add_parser(sub)
+    handoff.add_parser(sub)
 
     # run
     pr = sub.add_parser("run", help="Run a command with sync-to-async window and reactive wakeup")
@@ -917,7 +918,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     dispatch = {
         "run": _cmd_run,
-        "wait-login": _cmd_wait_login,
+        "wait-login": _cmd_wait,
+        "wait-for": _cmd_wait,
         "agent": _cmd_agent,
         "batch": _cmd_batch,
         "list": _cmd_list,

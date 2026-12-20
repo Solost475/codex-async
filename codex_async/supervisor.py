@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import login
+from . import handoff as user_wait
 from .paths import get_db_path, is_windows
 from .proc import (
     CREATE_NEW_PROCESS_GROUP,
@@ -72,7 +72,7 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
     task = store.get_task(task_id)
     if not task:
         return 2
-    login_wait = task["kind"] == "login"
+    observing = task["kind"] in user_wait.NAMES
 
     log_path = Path(task["log_path"])
     task_dir = log_path.parent
@@ -103,8 +103,8 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
 
     def handle_control(req: dict[str, Any]) -> dict[str, Any]:
         action = req.get("action")
-        if login_wait and action in ("send_input", "eof"):
-            return {"ok": False, "error": "Sign in directly in your browser."}
+        if observing and action in ("send_input", "eof"):
+            return {"ok": False, "error": "Complete the action in the original application."}
         if action == "ping":
             return {"ok": True, "pid": os.getpid(), "child_pid": proc.pid if proc else None}
         if action == "send_input":
@@ -158,7 +158,14 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
             control_server = ControlServer(task_dir, handle_control)
             ctrl_path = control_server.start()
 
-            command = login.command() if login_wait else json.loads(task["command_json"])
+            if observing:
+                setup = send_control_request(handoff, {"action": "wait_setup"})
+                if not setup.get("ok") or setup["settings"]["kind"] != task["kind"]:
+                    raise RuntimeError("Observation handoff closed before setup.")
+                config = setup["settings"]
+                command = user_wait.command(config)
+            else:
+                command = json.loads(task["command_json"])
             shell_mode = bool(task["shell_mode"])
             cwd = task["cwd"]
             env = _build_child_env(task)
@@ -168,7 +175,7 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
                 "env": env,
                 "stdin": subprocess.PIPE,
                 "stdout": subprocess.PIPE,
-                "stderr": subprocess.DEVNULL if login_wait else subprocess.STDOUT,
+                "stderr": subprocess.DEVNULL if observing else subprocess.STDOUT,
             }
             if shell_mode:
                 popen_kwargs["shell"] = True
@@ -197,9 +204,9 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
                 control_path=str(ctrl_path),
             )
 
-            if login_wait:
-                exit_code = login.wait_for_page(proc, handoff)
-                _write_marker(log_f, log_lock, login.outcome(exit_code))
+            if observing:
+                exit_code = user_wait.wait_for_signal(proc, handoff, config)
+                _write_marker(log_f, log_lock, user_wait.outcome(task["kind"], exit_code))
             else:
                 # For subagent tasks, feed the prompt and close stdin.
                 if prompt_file and prompt_file.is_file() and proc.stdin is not None:

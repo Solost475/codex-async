@@ -10,6 +10,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from .handoff import NAMES as WAIT_NAMES
+
 TERMINAL_TASK_STATUSES = ("completed", "failed", "killed", "orphaned")
 
 SCHEMA_SQL = """
@@ -305,14 +307,15 @@ class TaskStore:
             wakeup_status = "pending"
 
         with self.transaction() as conn:
-            if kind == "login" and thread_id:
+            if kind in WAIT_NAMES and thread_id:
+                placeholders = ",".join("?" for _ in WAIT_NAMES)
                 active = conn.execute(
-                    "SELECT task_id FROM tasks WHERE thread_id=? AND kind='login' "
+                    f"SELECT task_id FROM tasks WHERE thread_id=? AND kind IN ({placeholders}) "
                     "AND status IN ('starting','running') AND cancel_requested=0",
-                    (thread_id,),
+                    (thread_id, *WAIT_NAMES),
                 ).fetchone()
                 if active:
-                    raise ValueError(f"Login wait {active['task_id']} is already active for this thread.")
+                    raise ValueError(f"User handoff {active['task_id']} is already active for this thread.")
             conn.execute(
                 """
                 INSERT INTO tasks (

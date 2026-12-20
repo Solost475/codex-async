@@ -632,6 +632,60 @@ class CodexAsyncTestCase(unittest.TestCase):
         self.assertEqual(store.list_tasks(include_finished=False), [])
         self.assertEqual(self.read_wakeups(), [])
 
+    def test_user_file_wait_ignores_old_and_empty_files_and_detects_atomic_save(self) -> None:
+        path = self.tmp_dir / "private-document.csv"
+        path.write_text("old version", encoding="utf-8")
+        self.run_cli("update-steps", "--new", stdin_text=json.dumps([
+            {"title": "Save the export", "status": "in_progress"}
+        ]), check=True)
+        result = self.run_cli("wait-for", "--file", str(path), "--json", "--timeout", "10", check=True)
+        job = json.loads(result.stdout)
+        self.assertEqual(job["plan"]["state"], "waiting_for_user")
+        self.assertTrue(job["wakeup_armed"])
+        self.assertEqual(self.run_cli("wait-for", "--pid", str(os.getpid())).returncode, 1)
+        self.assertFalse(self.read_wakeups())
+        path.write_bytes(b"")
+        time.sleep(0.65)
+        self.assertEqual(json.loads(self.run_cli("status", job["task_id"], "--json").stdout)["status"], "running")
+        path.with_suffix(".part").write_text("private file contents", encoding="utf-8")
+        path.with_suffix(".part").replace(path)
+        events = self.wait_for_wakeups(1)
+        self.assertEqual(len(events), 1)
+        self.assertIn("File save", events[0]["message"])
+        self.assertIn("ready_for_review", events[0]["message"])
+        task = self.wait_for_task_terminal(job["task_id"])
+        self.assertEqual(task["exit_code"], 0)
+        for private in (path.name, "private file contents"):
+            self.assertNotIn(private, result.stdout + json.dumps(events) + json.dumps(task))
+
+    def test_user_wait_times_out_on_an_unchanged_file(self) -> None:
+        path = self.tmp_dir / "already-there"
+        path.write_text("existing", encoding="utf-8")
+        job = json.loads(self.run_cli(
+            "wait-for", "--file", str(path), "--timeout", "1", "--json", check=True
+        ).stdout)
+        (self.tmp_dir / "unrelated").write_text("other", encoding="utf-8")
+        self.assertIn("Wait expired", self.wait_for_wakeups(1)[0]["message"])
+        self.assertEqual(self.wait_for_task_terminal(job["task_id"])["exit_code"], 2)
+
+    def test_cancel_observation_then_wait_for_process_exit(self) -> None:
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+            try:
+                args = ("wait-for", "--pid", str(child.pid), "--json", "--timeout", "10")
+                first = json.loads(self.run_cli(*args, check=True).stdout)
+                self.run_cli("kill", first["task_id"], "--force", check=True)
+                self.assertIsNone(child.poll())
+                second = json.loads(self.run_cli(*args, check=True).stdout)
+                child.communicate(b"exit\n", timeout=5)
+                events = self.wait_for_wakeups(1)
+                self.assertEqual(len(events), 1)
+                self.assertIn(second["task_id"], events[0]["message"])
+                self.assertNotIn(first["task_id"], events[0]["message"])
+                self.assertIn("Verify its outcome", events[0]["message"])
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
     def test_12_wsl_interop_filter_and_bounded_reader(self) -> None:
         self.assertTrue(_is_windows_interop_path("/mnt/c/Users/foo/AppData/Roaming/npm/codex"))
         self.assertTrue(_is_windows_interop_path("/mnt/d/tools/codex.exe"))

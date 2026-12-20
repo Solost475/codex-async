@@ -1,6 +1,6 @@
 ---
 name: codex-async
-description: Use codex-async for long-running commands, builds, tests, training, evaluations, downloads, dev servers, parallel jobs, and browser sign-in handoffs. Suspend while waiting for a user to log in and resume the original conversation on a verified page signal or a task event.
+description: Use codex-async for long commands, tests, training, parallel jobs, and any workflow that would otherwise ask the user to reply when done. Detect observable human actions such as sign-in, file saves, exports, desktop settings changes, and installer completion, then resume the original conversation.
 metadata:
   short-description: Suspend and resume multistep tasks and subagents in the same Codex thread
 ---
@@ -26,6 +26,24 @@ JSON
 - Use `--new` once per independent objective. On every meaningful change, submit the complete array with `codex-async update-steps --after REVISION`. Use the latest returned revision number. For a stale result, read `codex-async steps --json` once and reconcile with the user's latest request.
 - Show progress in the chat. If the host exposes `update_plan`, mirror each title as `step`, map `done` to `completed`, and keep `pending` and `in_progress`. Otherwise show the short `N/M steps` checklist in the handoff and final response. Keep long histories on disk.
 - Jobs inherit the current thread's in-progress plan. Launch independent work together when authorized. Launch dependent work only after checking the prerequisite output. Use `batch --wake-mode all` for a single completion event across workers.
+
+## Before asking a user to tell you when they are done
+
+Default to automatic detection for every observable human handoff. Decide what evidence would demonstrate the requested action, arm one matching observer **before** asking the user to act, and verify that it started. Choose the narrowest signal for the current step.
+
+| User action | Signal to arm |
+| --- | --- |
+| Save, edit, download or export a file | `codex-async wait-for --file PATH` watches a specific new or changed nonempty file. Use the final filename in an existing directory. |
+| Complete a browser step | `codex-async wait-for --url URL --marker LABEL` detects a new visible control on the original tab. For redirects from another site add `--from-origin ORIGIN`. Use `wait-login` for sign-in. |
+| Change a desktop setting or complete a wizard | `codex-async wait-for --window HWND --marker LABEL` observes a known Windows window and a newly visible or enabled control. |
+| Finish an existing installer or editor process | `codex-async wait-for --pid PID` observes its exit on the same OS. Check the installation or output separately. |
+| An application provides its own blocking wait command | Start that command once via `codex-async run --wait-ms 0 -- ...`. Use the normal completion event. |
+
+Use only an authorized, non-sensitive target. Keep credentials, private paths, browser redirects and account details out of plan titles. Prefer `steps` for a progress check. For a missing, ambiguous or inaccessible signal, use the smallest necessary manual handoff. A choice, declaration, transaction consent or other explicit approval must come from the user.
+
+Once armed, give a short instruction describing what the user should do and which signal will resume the chat. Finish any required browser handoff and end the turn. Avoid requesting a completion reply. The default timeout is 900 seconds. Set `--timeout` to fit the task. Each thread has one pending human handoff at a time.
+
+When the signal arrives, verify the actual outcome and account against the latest user instructions. File stability, process exit and visible controls are cues to recheck. Continue the remaining authorized work once verified. On timeout, cancellation or observation failure, keep the step open. If the user already replied or changed direction, cancel the pending observer and reconcile any late event before acting.
 
 ## When the user needs to sign in
 

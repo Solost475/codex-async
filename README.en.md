@@ -9,6 +9,7 @@
 - Codex can end its turn during builds, tests, or training runs, **saving the tokens spent on repeated progress checks**.
 - **Full logs stay local.** The conversation receives the exit code, elapsed time, a short summary, and the log path.
 - Run multiple commands or subagents in parallel and **wake the conversation once** when they all finish.
+- When you need to sign in, save a file, or change a setting, Codex can detect the result and resume without a “done” reply.
 
 ## Installation
 
@@ -97,6 +98,7 @@ codex-async doctor
 | Run independent jobs | `batch --wake-mode all` | By default, one summary covers all successes and failures. Choose `each` for individual results or `none` for silent execution. |
 | Delegate a code review | `agent --role ... --prompt ...` | A separate `codex exec` process returns a report excerpt and the full report path. |
 | Continue after sign-in | `wait-login` | The original thread wakes to verify the session when the target page and controls appear. |
+| Continue after another user action | `wait-for` | Send one notification when a file, process, page or window meets the condition. |
 | Keep a dev server running | `run --daemon` | The server detaches immediately with completion notifications disabled. |
 | Record a job silently | `run --no-wake` | Inspect the result locally by task ID. |
 
@@ -127,6 +129,25 @@ For an independent review, delegate the work to a read-only subagent.
 codex-async agent --role "Code reviewer" --sandbox read-only \
   --prompt "Review the current changes for race conditions and summarize the findings."
 ```
+
+### Resume after a user action
+
+When a step needs your input, the skill looks for an observable completion signal. Try this prompt.
+
+> I'll export the data manually. When I save report.csv in this directory, check the columns and row count, then summarize the data.
+
+Codex arms the observer before asking you to act. The original conversation resumes to check the saved file. Existing files, empty files and unrelated changes do not count as success.
+
+| Action | Example | Trigger |
+| --- | --- | --- |
+| Save or download | `codex-async wait-for --file report.csv` | A new or updated file in an existing directory is nonempty and briefly stable. |
+| Finish an installer | `codex-async wait-for --pid 1234` | The specified process exits. Codex then checks the installation. |
+| Complete a web step | `codex-async wait-for --url https://example.org/app --marker "Saved"` | A control appears or becomes enabled at the target URL on the original tab. Use `--from-origin` for cross-site redirects. |
+| Change a desktop setting | `codex-async wait-for --window 1234 --marker "Connected"` | A control becomes visible and enabled in the specified window. |
+
+File and process observers support Linux, macOS and Windows. Page and window observers require a Windows desktop, with Chrome or Edge for browser events. Substitute the actual process ID or window handle and the control's exact accessible name.
+
+Each thread can have one pending human handoff. The default timeout is 15 minutes. Set `--timeout` in seconds or cancel the observer with `codex-async kill TASK_ID`. A signal triggers verification. Codex asks directly when a reliable signal is missing or a decision requires your explicit consent.
 
 ### Wait for browser sign-in
 
@@ -181,6 +202,7 @@ The [Codex skill](codex_async/skill_template/SKILL.md) records a plan for multi-
 | `waiting_for_tasks` | One or more linked tasks are active. |
 | `waiting_for_subagents` | All remaining workers are subagents. |
 | `waiting_for_login` | Waiting for browser sign-in. |
+| `waiting_for_user` | Waiting for the completion signal of a user action. |
 | `ready_for_review` | Results are ready for Codex to inspect. |
 | `fully_idle` | The agent has marked every step done. |
 

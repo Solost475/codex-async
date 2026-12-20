@@ -23,8 +23,11 @@ public sealed class LoginWatcher
 
     public LoginWatcher(string loginOrigin, string targetUrl, string[] names)
     {
-        origin = new Uri(loginOrigin);
-        target = new Uri(targetUrl);
+        if (!String.IsNullOrEmpty(targetUrl))
+        {
+            origin = new Uri(loginOrigin);
+            target = new Uri(targetUrl);
+        }
         markers = names;
     }
 
@@ -71,9 +74,9 @@ public sealed class LoginWatcher
 
     private bool Ready()
     {
-        if (!OnOriginalTab()) return false;
-        var document = window.FindFirst(TreeScope.Descendants, Document);
-        if (!AtTarget(Location(document))) return false;
+        if (target != null && !OnOriginalTab()) return false;
+        var document = target == null ? window : window.FindFirst(TreeScope.Descendants, Document);
+        if (target != null && !AtTarget(Location(document))) return false;
         foreach (string label in markers)
         {
             var condition = new AndCondition(
@@ -84,13 +87,14 @@ public sealed class LoginWatcher
                 new NotCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)));
             var match = document.FindFirst(TreeScope.Descendants, condition);
             if (match == null) return false;
+            if (target == null) continue;
             // A matching control inside a third-party frame cannot establish readiness.
             var parent = TreeWalker.RawViewWalker.GetParent(match);
             while (parent != null && parent.Current.ControlType != ControlType.Document)
                 parent = TreeWalker.RawViewWalker.GetParent(parent);
             if (parent == null || !Automation.Compare(parent, document)) return false;
         }
-        return OnOriginalTab() && AtTarget(Location(document));
+        return target == null || (OnOriginalTab() && AtTarget(Location(document)));
     }
 
     private void Subscribe(AutomationElement browser)
@@ -150,8 +154,18 @@ public sealed class LoginWatcher
         {
             var selected = new IntPtr(handle);
             if (!IsWindow(selected)) return 3;
+            if (target == null)
+            {
+                window = AutomationElement.FromHandle(selected);
+                // A browser requires a URL and a bound tab, even with an explicit handle.
+                using (var process = Process.GetProcessById(window.Current.ProcessId))
+                    if (process.ProcessName == "chrome" || process.ProcessName == "msedge") return 3;
+                hwnd = selected;
+                return 0;
+            }
             return Matches(AutomationElement.FromHandle(selected), processName) ? 0 : 3;
         }
+        if (target == null) return 3;
 
         var windows = AutomationElement.RootElement.FindAll(TreeScope.Children,
             new PropertyCondition(AutomationElement.ClassNameProperty, "Chrome_WidgetWin_1"));
@@ -169,7 +183,7 @@ public sealed class LoginWatcher
         return window == null ? 3 : 0;
     }
 
-    public int Wait(string browser, long handle, int timeoutSeconds)
+    public int Wait(string browser, long handle, int timeoutSeconds, bool allowAlreadyReady)
     {
         try
         {
@@ -185,6 +199,8 @@ public sealed class LoginWatcher
                 {
                     if (Ready())
                     {
+                        // A pre-existing success banner is not a new user action.
+                        if (!armed && !allowAlreadyReady) return 7;
                         // Check twice to reject transient redirects and tab switches.
                         Thread.Sleep(400);
                         if (clock.Elapsed.TotalSeconds < timeoutSeconds && Ready()) return 0;
