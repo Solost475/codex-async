@@ -148,7 +148,7 @@ class PlanRuntimeTests(unittest.TestCase):
         self.assertEqual(self.store.recover_events("owner", lambda pid: False), {"uncertain": 1})
         self.assertEqual(self.store.recover_events("owner", lambda pid: False), {"uncertain": 1})
 
-    def test_only_newly_verified_steps_report_and_summary_is_once_per_plan(self) -> None:
+    def test_verified_steps_are_silent_and_summary_is_once_per_plan(self) -> None:
         def save():
             return update_with_report(self.store, "owner", self.plan, new=False, after=None)[1]
 
@@ -157,14 +157,14 @@ class PlanRuntimeTests(unittest.TestCase):
         self.assertEqual(save(), {"kind": "silent", "lines": []})
         self.plan[0]["status"] = "done"
         self.plan[1]["status"] = "in_progress"
-        self.assertEqual(save(), {"kind": "milestone", "lines": ["✅ Check data"]})
+        self.assertEqual(save(), {"kind": "silent", "lines": []})
         self.assertEqual(save()["kind"], "silent")
         self.plan[0]["status"] = "in_progress"
         self.assertEqual(save()["kind"], "silent")
         self.plan[0]["status"] = "done"
         self.assertEqual(save()["kind"], "silent")
         self.plan[1]["status"] = "done"
-        self.assertEqual(save(), {"kind": "summary", "lines": ["✅ Evaluate"]})
+        self.assertEqual(save(), {"kind": "summary", "lines": ["✅ Check data", "✅ Evaluate"]})
         self.assertEqual(save()["kind"], "silent")
 
     def test_native_receipt_resolves_before_ack_and_never_transmits_logs(self) -> None:
@@ -192,9 +192,16 @@ class PlanRuntimeTests(unittest.TestCase):
         ):
             deliver = connect.return_value.__enter__.return_value.deliver
             deliver.side_effect = accept
-            self.assertTrue(flush_thread_wakeups(
-                self.store, self.root, thread_id="owner", codex_bin="codex", codex_home=None, debounce_sec=0
-            ))
+            self.assertTrue(
+                flush_thread_wakeups(
+                    self.store,
+                    self.root,
+                    thread_id="owner",
+                    codex_bin="codex",
+                    codex_home=None,
+                    debounce_sec=0,
+                )
+            )
             self.assertEqual(deliver.call_count, 1)
 
 

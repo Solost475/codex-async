@@ -7,7 +7,7 @@
 `codex-async` runs long jobs in the background for Codex CLI and Desktop. **When a job finishes, the result returns to the original conversation so Codex can continue with the next step.**
 
 - Codex can end its turn during builds, tests, or training runs, **saving the tokens spent on repeated progress checks**.
-- **Only verified milestones are reported.** Each gets a ✅, followed by one summary when the work is complete. Logs and local paths are available on demand.
+- **Advance automatically and summarize once.** Each verified stage gets a ✅ in the same checklist. Codex continues to the next step and interrupts only when it needs your input.
 - Run multiple commands or subagents in parallel and **wake the conversation once** when they all finish.
 - When you need to sign in, save a file, or change a setting, Codex can detect the result and resume without a “done” reply.
 
@@ -48,13 +48,34 @@ For project work, include the follow-up action in your request.
 
 Codex normally supplies `CODEX_THREAD_ID` to its shell. From an external terminal, add `--thread THREAD_ID` before `--` to target an existing conversation. With no target thread, the job still runs and records its result locally.
 
-### Milestone reports
+### Automatic stage progression
 
-Codex handles launches, waiting and background receipts quietly by default. Each verified milestone gets a single short update.
+> Prepare the data, train, evaluate, and generate a report. Verify each output before continuing. Ask me only when you need a decision and send one summary at the end.
 
-> ✅ Build artifacts passed integrity checks
+Progress updates locally. Run `codex-async steps` to see the current checklist, or open the `report_path` from `codex-async steps --json`. Each update replaces the same Markdown file. By default the conversation gets a single final summary.
 
-The last milestone goes into one overall summary. Codex attempts recovery before interrupting you for a blocker that needs your input. Ask for progress at any time or inspect `codex-async steps --history`.
+```text
+2/4 steps
+- ✅ Prepare data
+- ✅ Train
+- 🔄 Evaluate
+- ⏳ Generate report
+```
+
+Use `pipeline` for known commands. Run this Bash example at the repository root to execute two suites in order and wake the original thread once at the end.
+
+```bash
+codex-async pipeline --spec - <<'JSON'
+[
+  {"title":"Runtime tests","cmd":["python3","-m","unittest","discover","-s","tests","-p","test_runtime.py"]},
+  {"title":"CLI tests","cmd":["python3","-m","unittest","discover","-s","tests","-p","test_codex_async.py"]}
+]
+JSON
+```
+
+- Each stage has a `title` and a `cmd` argument array. Add an optional `verify` argument array for acceptance checks. Both commands must succeed to earn a check mark. Failure preserves completed stages, stops subsequent commands and returns control to Codex for diagnosis.
+- For a user decision, replace `cmd` with `ask`, for example `{"title":"Release","ask":"Publish now?"}`. The pipeline pauses and sends one question. After explicit approval use `codex-async resume TASK_ID --after REVISION`, or stop with `codex-async kill TASK_ID` if declined.
+- When later work depends on interpreting the results, Codex uses `codex-async advance --after REVISION` after verification to check off the current step and activate the next pending one. Use the latest checklist revision.
 
 ## Manual installation
 
@@ -206,7 +227,7 @@ The [native client](codex_async/app_server.py) sends a short receipt as tool out
 
 ### Conversation plans
 
-The [Codex skill](codex_async/skill_template/SKILL.md) records a plan for multi-stage work. A step can span several attempts. For example, after a build exits, Codex verifies the package before marking the build step complete. The `report.kind` field in `update-steps --json` uses `silent`, `milestone` and `summary` to signal quiet continuation, a new verified outcome and a final summary respectively.
+The [Codex skill](codex_async/skill_template/SKILL.md) records a plan for multi-stage work. A step can span several attempts. For example, after a build exits, Codex verifies the package before marking the build step complete. The `report.kind` field in `update-steps --json` stays `silent` during intermediate stages and returns `summary` once when the plan is complete.
 
 | Plan state | Meaning |
 | --- | --- |
@@ -214,7 +235,8 @@ The [Codex skill](codex_async/skill_template/SKILL.md) records a plan for multi-
 | `waiting_for_tasks` | One or more linked tasks are active. |
 | `waiting_for_subagents` | All remaining workers are subagents. |
 | `waiting_for_login` | Waiting for browser sign-in. |
-| `waiting_for_user` | Waiting for the completion signal of a user action. |
+| `waiting_for_user` | Waiting for a user action signal or an answer to a question. |
+| `blocked` | A stage failed or was cancelled. Subsequent steps have not run. |
 | `ready_for_review` | Results are ready for Codex to inspect. |
 | `fully_idle` | The agent has marked every step done. |
 

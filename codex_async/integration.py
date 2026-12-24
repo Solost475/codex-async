@@ -22,11 +22,18 @@ LEGACY_GUIDANCE = b"\n".join(
         b"",
     )
 )
-REPORTING = (
+PREVIOUS_REPORTING = (
     "Treat codex-async result NUMBER as an internal receipt. Run that command once in "
     "the original thread and continue silently. Skip launch, waiting and receipt replies. "
     "For codex-async work, report only newly verified milestones, one short line each "
     "prefixed with ✅. Give one summary after all requested results are verified."
+)
+PREVIOUS_GUIDANCE = LEGACY_GUIDANCE.replace(END, PREVIOUS_REPORTING.encode() + b"\n" + END)
+REPORTING = (
+    "Treat codex-async result NUMBER as an internal receipt. Run it once in the original thread. "
+    "Use the codex-async skill for multi-stage work. Advance automatically after verification, "
+    "update the local ✅ checklist silently, and notify the user only when their input is needed. "
+    "Answer direct questions. Give one summary when the full objective is complete."
 )
 GUIDANCE = LEGACY_GUIDANCE.replace(END, REPORTING.encode() + b"\n" + END)
 
@@ -61,12 +68,14 @@ def _set_guidance(path: Path, enabled: bool) -> None:
     exists = path.exists()
     data = path.read_bytes() if exists else b""
     block = _block(data)
-    legacy = LEGACY_GUIDANCE.replace(b"\n", b"\r\n") if b"\r\n" in data else LEGACY_GUIDANCE
-    separator = b"\r\n\r\n" if b"\r\n" in data else b"\n\n"
+    newline = b"\r\n" if b"\r\n" in data else b"\n"
+    prior = (g.replace(b"\n", newline) for g in (PREVIOUS_GUIDANCE, LEGACY_GUIDANCE))
+    legacy = next((g for g in prior if g in data), None)
+    separator = newline * 2
     if enabled:
         if block in data:
             return
-        if legacy in data:
+        if legacy:
             replacement = data.replace(legacy, block, 1)
         elif START in data or END in data:
             raise ValueError(
@@ -74,7 +83,7 @@ def _set_guidance(path: Path, enabled: bool) -> None:
             )
         else:
             replacement = data + (separator if exists else b"") + block
-    elif block in data or legacy in data:
+    elif block in data or legacy:
         if block not in data:
             block = legacy
         if data == block:

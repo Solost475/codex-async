@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -73,6 +74,7 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
     if not task:
         return 2
     observing = task["kind"] in user_wait.NAMES
+    pipeline = task["kind"] == "pipeline"
 
     log_path = Path(task["log_path"])
     task_dir = log_path.parent
@@ -103,6 +105,15 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
 
     def handle_control(req: dict[str, Any]) -> dict[str, Any]:
         action = req.get("action")
+        if pipeline and action in ("send_input", "eof"):
+            return {"ok": False, "error": "Use resume with the waiting revision."}
+        if pipeline and action == "resume":
+            if proc is None or proc.stdin is None:
+                return {"ok": False}
+            with stdin_lock:
+                proc.stdin.write(f"{int(req['revision'])}\n".encode("ascii"))
+                proc.stdin.flush()
+            return {"ok": True}
         if observing and action in ("send_input", "eof"):
             return {"ok": False, "error": "Complete the action in the original application."}
         if action == "ping":
@@ -158,7 +169,9 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
             control_server = ControlServer(task_dir, handle_control)
             ctrl_path = control_server.start()
 
-            if observing:
+            if pipeline:
+                command = [sys.executable, "-m", "codex_async.pipeline", str(store.db_path), task_id]
+            elif observing:
                 setup = send_control_request(handoff, {"action": "wait_setup"})
                 if not setup.get("ok") or setup["settings"]["kind"] != task["kind"]:
                     raise RuntimeError("Observation handoff closed before setup.")
@@ -167,7 +180,7 @@ def run_supervisor(task_id: str, state_dir: Path, prompt_file: Optional[Path] = 
             else:
                 command = json.loads(task["command_json"])
             shell_mode = bool(task["shell_mode"])
-            cwd = task["cwd"]
+            cwd = str(state_dir) if pipeline else task["cwd"]
             env = _build_child_env(task)
 
             popen_kwargs: dict[str, Any] = {

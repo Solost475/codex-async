@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import __version__, handoff, integration
+from . import __version__, handoff, integration, pipeline, progress
 from .paths import (
     format_duration,
     get_codex_home,
@@ -32,7 +32,7 @@ from .proc import (
     send_control_request,
     terminate_process_tree,
 )
-from .steps import batch_steps, checklist, read_plan, render_plan, update_with_report
+from .steps import advance, batch_steps, checklist, read_plan, render_plan, update_with_report
 from .store import TERMINAL_TASK_STATUSES, TaskStore
 from .subagent import (
     create_and_launch_cmd_task,
@@ -43,7 +43,7 @@ from .subagent import (
 from .wakeup import flush_thread_wakeups, format_result, probe_daemon_status
 
 _YIELD = (
-    "End the turn when blocked on this work. Skip launch and wait announcements. "
+    "End the turn quietly while waiting. Only interrupt for required user input. "
     "Handle codex-async result receipts internally, without acknowledging them."
 )
 
@@ -121,8 +121,29 @@ def _cmd_wait(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> in
     return _submit(args, store, state_dir, [args.subcommand], False, name, config)
 
 
+def _cmd_pipeline(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    raw = sys.stdin.read() if args.spec == "-" else Path(args.spec).read_text(encoding="utf-8")
+    return _submit(args, store, state_dir, pipeline.validate(json.loads(raw)), False, "pipeline")
+
+
+def _cmd_resume(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    task = store.get_task(args.task_id)
+    if not task or task["kind"] != "pipeline" or task["status"] != "running":
+        raise ValueError("No running pipeline with this ID.")
+    if task["thread_id"] and task["thread_id"] != _resolve_thread_id(args.thread):
+        raise ValueError("Resume in the original thread.")
+    plan = read_plan(store, job_id=args.task_id)
+    if plan["revision"] != args.after or plan["state"] != "waiting_for_user":
+        raise ValueError("This revision is not awaiting user input.")
+    response = send_control_request(Path(task["control_path"]), {"action": "resume", "revision": args.after})
+    if not response.get("ok"):
+        raise ValueError("Could not resume this stage.")
+    _emit(response, args.json, "Resumed. " + _YIELD)
+    return 0
+
+
 def _submit(
-    args: argparse.Namespace, store: TaskStore, state_dir: Path, command: str | list[str],
+    args: argparse.Namespace, store: TaskStore, state_dir: Path, command: str | list[str] | list[dict],
     shell_mode: bool, default_name: str, wait_config: dict[str, Any] | None = None,
 ) -> int:
     is_daemon = bool(args.daemon)
@@ -131,6 +152,9 @@ def _submit(
     wakeup_enabled = (not args.no_wake) and (not is_daemon) and bool(thread_id)
     cwd = args.cwd or os.getcwd()
 
+    kind = wait_config["kind"] if wait_config else "cmd"
+    if args.subcommand == "pipeline":
+        kind = "pipeline"
     task = create_and_launch_cmd_task(
         store,
         state_dir,
@@ -142,7 +166,7 @@ def _submit(
         codex_home=args.codex_home,
         codex_bin=args.codex_bin,
         is_daemon=is_daemon,
-        kind=wait_config["kind"] if wait_config else "cmd",
+        kind=kind,
         sync_active=(wait_ms > 0 or wait_config is not None),
         wakeup_enabled=wakeup_enabled,
         notify_timeout_sec=args.notify_timeout,
@@ -150,6 +174,9 @@ def _submit(
         start_now=False,
     )
     task_id = task["task_id"]
+    if kind == "pipeline":
+        plan = read_plan(store, job_id=task_id)
+        progress.refresh_report(store, plan["plan_id"])
     ready = threading.Event()
     finished = threading.Event()
     deadline = time.monotonic() + wait_ms / 1000
@@ -228,6 +255,9 @@ def _submit(
         payload["timeout_sec"] = wait_config["timeout"]
         lines.append(f"Waiting for the requested signal (timeout {wait_config['timeout']}s).")
     _attach_plan(store, payload, lines)
+    if kind == "pipeline":
+        payload["kind"] = kind
+        lines.append(f"report_path: {payload['plan']['report_path']}")
     if cur["notify_timeout_sec"]:
         lines.append(f"notify_timeout_sec: {cur['notify_timeout_sec']}")
     if is_daemon:
@@ -496,8 +526,13 @@ def _cmd_result(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> 
 
 def _cmd_update_steps(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
     thread = _resolve_thread_id(args.thread)
-    spec = sys.stdin.read() if args.spec == "-" else Path(args.spec).read_text(encoding="utf-8")
-    plan_id, report = update_with_report(store, thread, json.loads(spec), new=args.new, after=args.after)
+    if args.subcommand == "advance":
+        if not thread:
+            raise ValueError("Use the original thread or pass --thread.")
+        plan_id, report = advance(store, thread, args.after)
+    else:
+        spec = sys.stdin.read() if args.spec == "-" else Path(args.spec).read_text(encoding="utf-8")
+        plan_id, report = update_with_report(store, thread, json.loads(spec), new=args.new, after=args.after)
     plan = read_plan(store, plan_id=plan_id)
     plan["report"] = report
     header = f"{plan_id} r{plan['revision']} | {plan['state']} | {report['kind']}"
@@ -520,6 +555,11 @@ def _cmd_steps(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> i
     if not batch and not tasks[0]:
         print(f"Unknown task or batch {args.id}", file=sys.stderr)
         return 1
+    if not batch and tasks[0]["kind"] == "pipeline":
+        _reconcile_task(store, tasks[0])
+        plan = read_plan(store, job_id=args.id, history=args.history)
+        _emit(plan, args.json, render_plan(plan))
+        return 0
     steps = batch_steps([_reconcile_task(store, t) for t in tasks])
     payload = {
         "id": args.id,
@@ -803,6 +843,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     handoff.add_parser(sub)
 
+    flow = sub.add_parser("pipeline", help="Run ordered stages with one final wakeup")
+    flow.add_argument("--spec", required=True, help="Stage JSON file or - for stdin")
+    flow.add_argument("--cwd", help="Working directory for all stages")
+    flow.add_argument("--name", default="pipeline")
+    flow.add_argument("--thread", help="Owner thread (default: CODEX_THREAD_ID)")
+    flow.add_argument("--no-wake", action="store_true", help="Run with local progress only")
+    flow.add_argument("--json", action="store_true")
+    flow.set_defaults(daemon=False, notify_timeout=None, batch=None, wait_ms=0, max_chars=500)
+
+    resume = sub.add_parser("resume", help="Continue a pipeline after the user resolves a question")
+    resume.add_argument("task_id")
+    resume.add_argument("--after", type=int, required=True, help="Revision awaiting the user's decision")
+    resume.add_argument("--thread")
+    resume.add_argument("--json", action="store_true")
+
+    accept = sub.add_parser("advance", help="Accept the verified current step and activate the next")
+    accept.add_argument("--after", type=int, required=True, help="Expected current plan revision")
+    accept.add_argument("--thread")
+    accept.add_argument("--json", action="store_true")
+
     # run
     pr = sub.add_parser("run", help="Run a command with sync-to-async window and reactive wakeup")
     pr.add_argument("--wait-ms", type=int, default=3000, help="Sync wait window in ms before backgrounding (default: 3000; 0=immediate async)")
@@ -945,6 +1005,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     dispatch = {
         "run": _cmd_run,
+        "pipeline": _cmd_pipeline,
+        "resume": _cmd_resume,
+        "advance": _cmd_update_steps,
         "wait-login": _cmd_wait,
         "wait-for": _cmd_wait,
         "agent": _cmd_agent,

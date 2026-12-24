@@ -267,6 +267,16 @@ def _result_status(store: TaskStore, event: dict[str, Any]) -> str:
     if not task:
         return "Unknown task"
     status = f"{task['task_id']} {task['kind']} {task['status']} exit={task['exit_code']}"
+    if task["kind"] == "pipeline":
+        if event["event_type"] == "task_input":
+            plan = read_plan(store, job_id=task["task_id"])
+            revision = json.loads(event["payload_json"])["revision"]
+            if plan["revision"] != revision or plan["state"] != "waiting_for_user":
+                return "This question has been resolved. Skip it."
+            return f"{task['task_id']} needs input. Ask the pending question once and await the user."
+        if task["status"] == "completed":
+            return f"{task['task_id']} all stages verified. Give one final summary."
+        return f"{status}. Inspect the blocked step and preserve completed work."
     if task["kind"] in handoff.NAMES:
         status += " " + handoff.outcome(task["kind"], task["exit_code"])
     return status
@@ -293,7 +303,7 @@ def format_result(store: TaskStore, events: list[dict[str, Any]], *, details: bo
     context, _ = truncate_text(context, max_chars=1000, keep="head")
     continuation = (
         "Internal event. Continue silently after checking the outcome and latest instructions. "
-        "Report only verified milestones. Summarize once at the end. "
+        "Update progress silently. Summarize once at the end. "
         "Ask for input only when blocked."
     )
     if not details:

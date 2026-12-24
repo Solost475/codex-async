@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from . import progress
 from .handoff import NAMES as WAIT_NAMES
 
 TERMINAL_TASK_STATUSES = ("completed", "failed", "killed", "orphaned")
@@ -177,10 +178,9 @@ class TaskStore:
         # Bind at submission, so retries share a step and late exits retain their original plan.
         if not thread_id:
             return
-        current = conn.execute(
-            "SELECT revision, steps_json FROM plan_snapshots WHERE thread_id=? "
-            "ORDER BY revision DESC LIMIT 1", (thread_id,)
-        ).fetchone()
+        current = progress.current(conn, thread_id)
+        if current and progress.managed(conn, current["plan_id"]):
+            return
         if current and any(s["status"] == "in_progress" for s in json.loads(current["steps_json"])):
             conn.execute(
                 "INSERT INTO plan_members(job_id, revision) VALUES (?, ?)",
@@ -354,7 +354,17 @@ class TaskStore:
                     now,
                 ),
             )
-            if not batch_id and not is_daemon:
+            if kind == "pipeline":
+                plan_id = generate_id("p")
+                steps = [
+                    {"title": stage["title"], "status": "in_progress" if index == 0 else "pending"}
+                    for index, stage in enumerate(command)
+                ]
+                revision = progress.snapshot(conn, plan_id, thread_id or task_id, steps)
+                conn.execute(
+                    "INSERT INTO plan_members(job_id, revision) VALUES (?, ?)", (task_id, revision)
+                )
+            elif not batch_id and not is_daemon:
                 self._bind_plan(conn, thread_id, task_id)
             row = conn.execute(
                 "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
@@ -577,6 +587,16 @@ class TaskStore:
                 new_status = "orphaned" if orphaned else "failed"
                 new_wakeup = row["wakeup_status"]
 
+            if row["kind"] == "pipeline":
+                plan = progress.for_job(conn, task_id)
+                steps = json.loads(plan["steps_json"])
+                stage = next(s for s in steps if s["status"] in ("in_progress", "waiting_for_user"))
+                if new_status == "completed":
+                    stage["status"] = "done"
+                else:
+                    stage["status"] = "cancelled" if cancel_req else "failed"
+                stage.pop("ask", None)
+                progress.snapshot(conn, plan["plan_id"], plan["thread_id"], steps)
             batch_id = row["batch_id"]
             batch_row = None
             if batch_id:
@@ -659,22 +679,26 @@ class TaskStore:
                             conn.execute("UPDATE batches SET wakeup_status='queued' WHERE batch_id=?", (batch_id,))
                             ready_batch = b_after
 
+        if row["kind"] == "pipeline":
+            progress.refresh_report(self, plan["plan_id"])
         return updated_task, ready_batch
 
     @staticmethod
     def _add_event(
-        conn: sqlite3.Connection, row: sqlite3.Row | dict[str, Any], kind: str, *, held: bool = False,
+        conn: sqlite3.Connection, row: sqlite3.Row | dict[str, Any], kind: str, *,
+        held: bool = False, revision: int | None = None,
     ) -> None:
         batch = kind.startswith("batch_")
         conn.execute(
             """
             INSERT INTO wakeup_events
-                (thread_id, codex_home, codex_bin, task_id, batch_id, event_type, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (thread_id, codex_home, codex_bin, task_id, batch_id, event_type, status, created_at, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (row["thread_id"], row["codex_home"], row["codex_bin"],
              None if batch else row["task_id"], row["batch_id"] if batch else None,
-             kind, "held" if held else "pending", time.time()),
+             kind, "held" if held else "pending", time.time(),
+             json.dumps({"revision": revision} if revision is not None else {})),
         )
 
     def release_unclaimed(self, task_id: str) -> bool:
@@ -737,6 +761,7 @@ class TaskStore:
                     not state or row["task_cancelled"] or row["batch_cancelled"]
                     or row["is_daemon"] or row["consumed_by"]
                     or (row["event_type"].endswith("_timeout") and state != "running")
+                    or (row["event_type"] == "task_input" and state in TERMINAL_TASK_STATUSES)
                 )
                 conn.execute(
                     "UPDATE wakeup_events SET status=? WHERE event_id=?",
@@ -782,7 +807,7 @@ class TaskStore:
                         sent_at=?, payload_json=? WHERE event_id=?
                     """,
                     (status, attempts, error, time.time() if sent else None,
-                     json.dumps(receipt), event["event_id"]),
+                     json.dumps({**json.loads(event["payload_json"]), **receipt}), event["event_id"]),
                 )
                 if event["event_type"] == "task_exit":
                     conn.execute(

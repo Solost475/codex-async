@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import time
 from typing import Any
 
+from . import progress
 from .handoff import NAMES as WAIT_NAMES
 from .paths import sanitize_ansi
 from .store import TaskStore, generate_id
@@ -68,25 +68,32 @@ def update_with_report(
     new: bool,
     after: int | None,
 ) -> tuple[str, dict[str, Any]]:
-    """Emit a progress cue only on acceptance, in the same transaction as the update."""
+    """Record verified progress quietly and request a summary once per plan."""
     if not thread_id:
         raise ValueError("Set CODEX_THREAD_ID or pass --thread to update a conversation plan.")
     steps = normalize_steps(spec)
-    encoded = json.dumps(steps, ensure_ascii=False)
     silent = {"kind": "silent", "lines": []}
     with store.transaction() as conn:
-        prev = conn.execute(
-            "SELECT * FROM plan_snapshots WHERE thread_id=? ORDER BY revision DESC LIMIT 1",
-            (thread_id,),
-        ).fetchone()
+        prev = progress.current(conn, thread_id)
         if after is not None and (not prev or after != prev["revision"]):
             raise ValueError("Stale plan revision. Read the latest steps before updating.")
         if new or not prev:
             plan_id = generate_id("p")
         else:
             plan_id = prev["plan_id"]
-            if prev["steps_json"] == encoded:
+            if progress.managed(conn, plan_id):
+                raise ValueError("The pipeline manages this checklist. Use --new for another plan.")
+            old = json.loads(prev["steps_json"])
+            if old == steps:
                 return plan_id, silent
+            accepting = sum(s["status"] == "done" for s in steps) > sum(
+                s["status"] == "done" for s in old
+            )
+            if accepting and not any(s["status"] == "in_progress" for s in steps):
+                for step in steps:
+                    if step["status"] == "pending":
+                        step["status"] = "in_progress"
+                        break
             if all(step["status"] == "done" for step in steps):
                 active = conn.execute(
                     "SELECT 1 FROM plan_members m JOIN plan_snapshots s USING(revision) "
@@ -97,29 +104,28 @@ def update_with_report(
                 ).fetchone()
                 if active:
                     raise ValueError("Plan still has active work. Wait for the outstanding results.")
-        # A completed job may still need review. Only explicit plan updates can
-        # produce a milestone, and retries of the same step should not repeat it.
-        seen = set()
-        summarized = False
-        for row in conn.execute(
-            "SELECT steps_json FROM plan_snapshots WHERE plan_id=?", (plan_id,)
-        ):
-            prior = json.loads(row["steps_json"])
-            seen.update(s["title"] for s in prior if s["status"] == "done")
-            summarized |= all(s["status"] == "done" for s in prior)
-        conn.execute(
-            "INSERT INTO plan_snapshots(plan_id,thread_id,steps_json,created_at) VALUES(?,?,?,?)",
-            (plan_id, thread_id, encoded, time.time()),
+        complete = all(s["status"] == "done" for s in steps)
+        summarize = complete and not any(
+            all(s["status"] == "done" for s in json.loads(row["steps_json"]))
+            for row in conn.execute("SELECT steps_json FROM plan_snapshots WHERE plan_id=?", (plan_id,))
         )
-    done = [step["title"] for step in steps if step["status"] == "done"]
-    lines = [f"✅ {title}" for title in dict.fromkeys(done) if title not in seen]
-    if summarized:
-        return plan_id, silent
-    if len(done) == len(steps):
-        return plan_id, {"kind": "summary", "lines": lines}
-    if lines:
-        return plan_id, {"kind": "milestone", "lines": lines}
+        progress.snapshot(conn, plan_id, thread_id, steps)
+    progress.refresh_report(store, plan_id)
+    if summarize:
+        return plan_id, {"kind": "summary", "lines": [f"✅ {s['title']}" for s in steps]}
     return plan_id, silent
+
+
+def advance(store: TaskStore, thread_id: str, revision: int) -> tuple[str, dict[str, Any]]:
+    """Accept the single current step. A stale repeat cannot advance another step."""
+    plan = read_plan(store, thread_id=thread_id)
+    if not plan or plan["revision"] != revision:
+        raise ValueError("Stale plan revision. Read the latest steps before advancing.")
+    active = [s for s in plan["steps"] if s["status"] == "in_progress"]
+    if plan["active_tasks"] or len(active) != 1:
+        raise ValueError("Advance requires one current step and no outstanding jobs.")
+    active[0]["status"] = "done"
+    return update_with_report(store, thread_id, plan["steps"], new=False, after=revision)
 
 
 def read_plan(
@@ -146,22 +152,20 @@ def read_plan(
                 (plan_id,),
             ).fetchone()
         else:
-            current = conn.execute(
-                "SELECT * FROM plan_snapshots WHERE thread_id=? ORDER BY revision DESC LIMIT 1",
-                (thread_id,),
-            ).fetchone()
+            current = progress.current(conn, thread_id)
         if not current or (thread_id and current["thread_id"] != thread_id):
             return None
         plan_id = current["plan_id"]
-        newest = conn.execute(
-            "SELECT plan_id FROM plan_snapshots WHERE thread_id=? ORDER BY revision DESC LIMIT 1",
-            (current["thread_id"],),
-        ).fetchone()
+        newest = progress.current(conn, current["thread_id"])
         jobs = _jobs(conn, plan_id)
         steps = json.loads(current["steps_json"])
         completed = sum(s["status"] == "done" for s in steps)
         active = [t for t in jobs if t["status"] in ("starting", "running")]
-        if active and all(t["kind"] == "login" for t in active):
+        if any(s["status"] == "waiting_for_user" for s in steps):
+            state = "waiting_for_user"
+        elif any(s["status"] in ("failed", "cancelled") for s in steps):
+            state = "blocked"
+        elif active and all(t["kind"] == "login" for t in active):
             state = "waiting_for_login"
         elif active and all(t["kind"] in WAIT_NAMES for t in active):
             state = "waiting_for_user"
@@ -179,6 +183,7 @@ def read_plan(
             state = "in_progress"
         result = {
             "plan_id": plan_id,
+            "report_path": str(progress.report_path(store.db_path, plan_id)),
             "revision": current["revision"],
             "state": state,
             "completed": completed,
@@ -187,7 +192,7 @@ def read_plan(
             "active_tasks": [t["task_id"] for t in active],
             "superseded": newest["plan_id"] != plan_id,
         }
-        if job_id:
+        if job_id and not progress.managed(conn, plan_id):
             result["submitted_revision"] = link["revision"]
         if history:
             result["snapshots"] = [
@@ -260,7 +265,7 @@ def checklist(steps: list[dict[str, str]], *, limit: int | None = None) -> str:
 def render_plan(plan: dict[str, Any], *, limit: int | None = None) -> str:
     lines = [
         f"{plan['plan_id']} r{plan['revision']} | {plan['state']}",
-        checklist(plan["steps"], limit=limit),
+        *progress.stage_lines(plan["steps"], limit=limit),
     ]
     if plan["superseded"]:
         lines.append(

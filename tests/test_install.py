@@ -133,3 +133,11 @@ class InstallationTests(unittest.TestCase):
         self.assertIn("✅".encode(), updated)
         self.skill_command("uninstall-skill")
         self.assertEqual(self.instructions.read_bytes(), existing)
+
+    def test_upgrade_silently_advances_instead_of_announcing_every_stage(self) -> None:
+        self.instructions.write_bytes(integration.PREVIOUS_GUIDANCE)
+        self.skill_command("install-skill")
+        updated = self.instructions.read_text(encoding="utf-8")
+        self.assertIn("Advance automatically", updated)
+        self.assertNotIn("report only newly verified milestones", updated)
+        self.assertIn("codex-async pipeline", self.skill.read_text(encoding="utf-8"))

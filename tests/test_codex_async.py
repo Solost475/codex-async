@@ -624,12 +624,12 @@ class CodexAsyncTestCase(unittest.TestCase):
         steps[0]["status"] = "done"
         steps[1]["status"] = "in_progress"
         advance = self.run_cli("update-steps", "--after", str(first["revision"]), stdin_text=json.dumps(steps), check=True)
-        self.assertEqual(advance.stdout.splitlines()[1:], ["✅ Prepare"])
+        self.assertTrue(advance.stdout.strip().endswith("silent"))
         second = self.run_cli("run", "--json", "--", sys.executable, "-c", "print('OK')", check=True)
         self.assertEqual(json.loads(second.stdout)["mode"], "sync")
         steps[1]["status"] = "done"
         completed = self.run_cli("update-steps", "--json", stdin_text=json.dumps(steps), check=True)
-        self.assertEqual(json.loads(completed.stdout)["report"], {"kind": "summary", "lines": ["✅ Check"]})
+        self.assertEqual(json.loads(completed.stdout)["report"], {"kind": "summary", "lines": ["✅ Prepare", "✅ Check"]})
         repeated = self.run_cli("update-steps", "--json", stdin_text=json.dumps(steps), check=True)
         self.assertEqual(json.loads(repeated.stdout)["report"], {"kind": "silent", "lines": []})
         final = json.loads(self.run_cli("steps", "--history", "--json", check=True).stdout)
@@ -704,6 +704,98 @@ class CodexAsyncTestCase(unittest.TestCase):
             finally:
                 if child.poll() is None:
                     child.kill()
+
+    def start_pipeline(self, stages: list[dict]) -> dict:
+        launched = self.run_cli(
+            "pipeline", "--spec", "-", "--json", "--cwd", str(self.tmp_dir),
+            stdin_text=json.dumps(stages), check=True,
+        )
+        return json.loads(launched.stdout)
+
+    def test_pipeline_six_stages_advance_with_one_notification(self) -> None:
+        stages = []
+        for i in range(6):
+            command = (
+                "from pathlib import Path; "
+                "p=Path('count'); "
+                f"assert (int(p.read_text()) if p.exists() else 0)=={i}; "
+                f"p.write_text('{i + 1}')"
+            )
+            stages.append({
+                "title": f"Stage {i + 1}",
+                "cmd": [sys.executable, "-c", command],
+                "verify": [sys.executable, "-c", f"assert open('count').read()=='{i + 1}'"],
+            })
+        job = self.start_pipeline(stages)
+        events = self.wait_for_wakeups(1)
+        self.assertEqual(len(events), 1)
+        plan = json.loads(self.run_cli("steps", job["task_id"], "--history", "--json", check=True).stdout)
+        self.assertEqual(plan["state"], "fully_idle")
+        self.assertEqual([event["event_type"] for event in plan["events"]], ["task_exit"])
+        self.assertEqual([sum(s["status"] == "done" for s in r["steps"]) for r in plan["snapshots"]],
+                         list(range(7)))
+        self.assertEqual(plan["snapshots"][2]["steps"][2]["status"], "in_progress")
+        report = Path(job["plan"]["report_path"]).read_text(encoding="utf-8")
+        self.assertIn("6/6 steps", report)
+        self.assertEqual(report.count("✅"), 6)
+        self.assertIn("6/6 steps", self.receipt_details(events[0]))
+        self.assertEqual((self.tmp_dir / "count").read_text(), "6")
+
+    def test_pipeline_human_gate_pauses_and_rejects_stale_approval(self) -> None:
+        job = self.start_pipeline([
+            {"title": "Prepare", "cmd": [sys.executable, "-c", "pass"]},
+            {"title": "Review", "ask": "Proceed with export?"},
+            {"title": "Export", "cmd": [sys.executable, "-c", "open('exported','w').close()"]},
+        ])
+        notices = self.wait_for_wakeups(1)
+        waiting = json.loads(self.run_cli("steps", "--json", check=True).stdout)
+        self.assertEqual(waiting["state"], "waiting_for_user")
+        self.assertEqual(waiting["completed"], 1)
+        self.assertIn("Proceed with export?", self.receipt_details(notices[0]))
+        report = Path(waiting["report_path"]).read_text(encoding="utf-8")
+        self.assertIn("⏸️ Review", report)
+        self.assertIn("⏳ Export", report)
+        resume = ["resume", job["task_id"], "--after"]
+        self.assertNotEqual(self.run_cli(*resume, str(waiting["revision"] - 1)).returncode, 0)
+        self.assertFalse((self.tmp_dir / "exported").exists())
+        self.run_cli(*resume, str(waiting["revision"]), check=True)
+        self.assertEqual(len(self.wait_for_wakeups(2)), 2)
+        final = json.loads(self.run_cli("steps", "--history", "--json", check=True).stdout)
+        self.assertEqual([e["event_type"] for e in final["events"]], ["task_input", "task_exit"])
+        self.assertEqual(final["completed"], 3)
+        self.assertTrue((self.tmp_dir / "exported").exists())
+
+    def test_pipeline_rejected_check_stops_before_next_command(self) -> None:
+        job = self.start_pipeline([
+            {"title": "Prepare", "cmd": [sys.executable, "-c", "pass"]},
+            {"title": "Verify", "cmd": [sys.executable, "-c", "pass"],
+             "verify": [sys.executable, "-c", "raise SystemExit(7)"]},
+            {"title": "Publish", "cmd": [sys.executable, "-c", "open('publish','w').close()"]},
+        ])
+        task = self.wait_for_task_terminal(job["task_id"])
+        self.assertEqual(task["exit_code"], 7)
+        plan = json.loads(self.run_cli("steps", "--json", check=True).stdout)
+        self.assertEqual([s["status"] for s in plan["steps"]], ["done", "failed", "pending"])
+        self.assertEqual(plan["state"], "blocked")
+        self.assertFalse((self.tmp_dir / "publish").exists())
+        self.assertEqual(len(self.wait_for_wakeups(1)), 1)
+
+    def test_advance_silently_updates_the_report_and_activates_the_next_step(self) -> None:
+        steps = [{"title": "First", "status": "in_progress"}, {"title": "Next", "status": "pending"}]
+        original = json.loads(self.run_cli(
+            "update-steps", "--new", "--json", stdin_text=json.dumps(steps), check=True
+        ).stdout)
+        accept = ["advance", "--after", str(original["revision"]), "--json"]
+        current = json.loads(self.run_cli(*accept, check=True).stdout)
+        self.assertEqual(current["report"], {"kind": "silent", "lines": []})
+        self.assertEqual(current["steps"][1]["status"], "in_progress")
+        report = Path(original["report_path"]).read_text(encoding="utf-8")
+        self.assertIn("✅ First", report)
+        self.assertIn("🔄 Next", report)
+        self.assertNotEqual(self.run_cli(*accept).returncode, 0)
+        result = json.loads(self.run_cli("advance", "--after", str(current["revision"]), "--json", check=True).stdout)
+        self.assertEqual(result["report"]["kind"], "summary")
+        self.assertFalse(self.read_wakeups())
 
     def test_12_wsl_interop_filter_and_bounded_reader(self) -> None:
         self.assertTrue(_is_windows_interop_path("/mnt/c/Users/foo/AppData/Roaming/npm/codex"))

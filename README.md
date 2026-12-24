@@ -7,7 +7,7 @@
 `codex-async` 让 Codex CLI 和 Desktop 在后台运行长任务。**任务结束后，结果会自动送回原对话，Codex 可以接着执行下一步。**
 
 - 构建、测试或训练期间，Codex 可以结束当前回合，**省去轮询进度消耗的 token**。
-- **只汇报已验收的成果**。每个阶段用 ✅ 标记，全部完成后给一份总结。日志和本地路径按需查看。
+- **自动推进，最后汇总**。每个阶段验收后在同一份进度清单中打 ✅，直接执行下一步。只有需要你介入时才会提前提醒。
 - 多个命令或子 Agent 可以并行运行，**全部结束后只唤醒一次**。
 - 需要你登录、保存文件或更改设置时，Codex 可以等到指定状态出现后自动继续，省去手动回复“好了”。
 
@@ -48,13 +48,34 @@ codex-async run --wait-ms 0 --name python-version -- python3 --version
 
 Codex 通常会为命令设置 `CODEX_THREAD_ID`。从外部终端启动时，在 `--` 前加上 `--thread THREAD_ID` 指定目标对话。未指定对话时，任务仍会运行，结果保存在本地。
 
-### 阶段汇报
+### 自动推进多个阶段
 
-Codex 默认静默处理启动、等待和后台回执。每个通过验收的阶段只汇报一次。
+> 依次准备数据、训练、评测并生成报告。每一步先验证产物，自动进入下一步。只在需要我决定时提醒，最后给我一份总结。
 
-> ✅ 构建产物已通过完整性检查
+进度会在本地持续更新。用 `codex-async steps` 查看当前清单，或打开 `codex-async steps --json` 中的 `report_path`。每次更新都会替换同一份 Markdown 文件。默认只在最后向对话发送总结。
 
-最后一个阶段与整体结果合并为一份总结。失败时先尝试处理，确实需要你操作时才提前打断。需要排查时可以直接询问进度，或使用 `codex-async steps --history`。
+```text
+2/4 steps
+- ✅ 准备数据
+- ✅ 训练
+- 🔄 评测
+- ⏳ 生成报告
+```
+
+对于已确定的命令，使用 `pipeline`。下面的 Bash 示例在本仓库根目录运行，按顺序执行两组测试，最后只唤醒原对话一次。
+
+```bash
+codex-async pipeline --spec - <<'JSON'
+[
+  {"title":"Runtime tests","cmd":["python3","-m","unittest","discover","-s","tests","-p","test_runtime.py"]},
+  {"title":"CLI tests","cmd":["python3","-m","unittest","discover","-s","tests","-p","test_codex_async.py"]}
+]
+JSON
+```
+
+- 每个阶段使用 `title` 和 `cmd`，可加 `verify` 指定验收命令。命令使用参数数组。执行和验收都成功才打勾。失败时保留已完成的步骤，停止后续命令，交给 Codex 诊断。
+- 需要人工决定时，用 `ask` 替代 `cmd`，例如 `{"title":"发布","ask":"现在发布吗？"}`。流程暂停并提醒一次。明确同意后执行 `codex-async resume TASK_ID --after REVISION`，拒绝时用 `codex-async kill TASK_ID` 停止。
+- 需要根据结果判断下一步时，Codex 在验收后运行 `codex-async advance --after REVISION`，自动勾选当前步骤、激活下一个待办并继续工作。版本号取自最新清单。
 
 ## 手动安装
 
@@ -206,7 +227,7 @@ codex-async kill-batch BATCH_ID
 
 ### 对话计划
 
-[Codex 技能](codex_async/skill_template/SKILL.md) 会为多阶段任务记录计划。一个步骤可以包含多次尝试。例如，构建命令退出后，Codex 会先验证安装包，再将构建步骤标记为完成。`update-steps --json` 返回的 `report.kind` 分别用 `silent`、`milestone` 和 `summary` 表示静默继续、汇报新成果和最终总结。
+[Codex 技能](codex_async/skill_template/SKILL.md) 会为多阶段任务记录计划。一个步骤可以包含多次尝试。例如，构建命令退出后，Codex 会先验证安装包，再将构建步骤标记为完成。`update-steps --json` 中的 `report.kind` 在中间阶段为 `silent`，全部验收后仅一次返回 `summary`。
 
 | 计划状态 | 含义 |
 | --- | --- |
@@ -214,7 +235,8 @@ codex-async kill-batch BATCH_ID
 | `waiting_for_tasks` | 仍有关联任务在运行。 |
 | `waiting_for_subagents` | 剩余工作都在等子 Agent 完成。 |
 | `waiting_for_login` | 正在等用户完成浏览器登录。 |
-| `waiting_for_user` | 正在等人工操作对应的完成信号。 |
+| `waiting_for_user` | 正在等人工操作的完成信号或需要用户回答的问题。 |
+| `blocked` | 阶段失败或已取消，后续步骤尚未执行。 |
 | `ready_for_review` | 结果已返回，等待 Codex 验收。 |
 | `fully_idle` | 所有步骤都已标为完成。 |
 
