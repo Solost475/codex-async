@@ -55,11 +55,25 @@ def update_steps(
     new: bool,
     after: int | None,
 ) -> str:
-    """Replace the complete plan; repeated identical writes are idempotent."""
+    """Replace the complete plan, preserving the original plan-ID API."""
+    plan_id, _ = update_with_report(store, thread_id, spec, new=new, after=after)
+    return plan_id
+
+
+def update_with_report(
+    store: TaskStore,
+    thread_id: str | None,
+    spec: Any,
+    *,
+    new: bool,
+    after: int | None,
+) -> tuple[str, dict[str, Any]]:
+    """Emit a progress cue only on acceptance, in the same transaction as the update."""
     if not thread_id:
         raise ValueError("Set CODEX_THREAD_ID or pass --thread to update a conversation plan.")
     steps = normalize_steps(spec)
     encoded = json.dumps(steps, ensure_ascii=False)
+    silent = {"kind": "silent", "lines": []}
     with store.transaction() as conn:
         prev = conn.execute(
             "SELECT * FROM plan_snapshots WHERE thread_id=? ORDER BY revision DESC LIMIT 1",
@@ -72,7 +86,7 @@ def update_steps(
         else:
             plan_id = prev["plan_id"]
             if prev["steps_json"] == encoded:
-                return plan_id
+                return plan_id, silent
             if all(step["status"] == "done" for step in steps):
                 active = conn.execute(
                     "SELECT 1 FROM plan_members m JOIN plan_snapshots s USING(revision) "
@@ -83,11 +97,29 @@ def update_steps(
                 ).fetchone()
                 if active:
                     raise ValueError("Plan still has active work. Wait for the outstanding results.")
+        # A completed job may still need review. Only explicit plan updates can
+        # produce a milestone, and retries of the same step should not repeat it.
+        seen = set()
+        summarized = False
+        for row in conn.execute(
+            "SELECT steps_json FROM plan_snapshots WHERE plan_id=?", (plan_id,)
+        ):
+            prior = json.loads(row["steps_json"])
+            seen.update(s["title"] for s in prior if s["status"] == "done")
+            summarized |= all(s["status"] == "done" for s in prior)
         conn.execute(
             "INSERT INTO plan_snapshots(plan_id,thread_id,steps_json,created_at) VALUES(?,?,?,?)",
             (plan_id, thread_id, encoded, time.time()),
         )
-    return plan_id
+    done = [step["title"] for step in steps if step["status"] == "done"]
+    lines = [f"✅ {title}" for title in dict.fromkeys(done) if title not in seen]
+    if summarized:
+        return plan_id, silent
+    if len(done) == len(steps):
+        return plan_id, {"kind": "summary", "lines": lines}
+    if lines:
+        return plan_id, {"kind": "milestone", "lines": lines}
+    return plan_id, silent
 
 
 def read_plan(

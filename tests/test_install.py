@@ -116,7 +116,20 @@ class InstallationTests(unittest.TestCase):
         self.assertFalse(self.instructions.exists())
         self.install()
         self.instructions.write_text(
-            "# Personal preference\n" + self.instructions.read_text(), encoding="utf-8"
+            "# Personal preference\n" + self.instructions.read_text(encoding="utf-8"), encoding="utf-8"
         )
         self.install("--uninstall")
         self.assertEqual(self.instructions.read_text(), "# Personal preference\n")
+
+    def test_upgrade_quiet_reporting_preserves_existing_rules(self) -> None:
+        existing = b"User defaults\r\n"
+        old = integration.LEGACY_GUIDANCE.replace(b"\n", b"\r\n")
+        self.instructions.write_bytes(existing + b"\r\n\r\n" + old)
+        self.skill_command("install-skill")
+        self.skill_command("install-skill")
+        updated = self.instructions.read_bytes()
+        self.assertEqual(updated.count(integration.START), 1)
+        self.assertIn(b"internal receipt", updated)
+        self.assertIn("✅".encode(), updated)
+        self.skill_command("uninstall-skill")
+        self.assertEqual(self.instructions.read_bytes(), existing)

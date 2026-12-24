@@ -11,7 +11,7 @@ from pathlib import Path
 SKILL = Path(__file__).parent / "skill_template" / "SKILL.md"
 START = b"<!-- codex-async:handoff -->"
 END = b"<!-- /codex-async:handoff -->"
-GUIDANCE = b"\n".join(
+LEGACY_GUIDANCE = b"\n".join(
     (
         START,
         b"Before asking the user to reply when a manual step is done, use the codex-async skill "
@@ -22,6 +22,13 @@ GUIDANCE = b"\n".join(
         b"",
     )
 )
+REPORTING = (
+    "Treat codex-async result NUMBER as an internal receipt. Run that command once in "
+    "the original thread and continue silently. Skip launch, waiting and receipt replies. "
+    "For codex-async work, report only newly verified milestones, one short line each "
+    "prefixed with ✅. Give one summary after all requested results are verified."
+)
+GUIDANCE = LEGACY_GUIDANCE.replace(END, REPORTING.encode() + b"\n" + END)
 
 
 def instructions_path(home: Path) -> Path:
@@ -54,16 +61,22 @@ def _set_guidance(path: Path, enabled: bool) -> None:
     exists = path.exists()
     data = path.read_bytes() if exists else b""
     block = _block(data)
+    legacy = LEGACY_GUIDANCE.replace(b"\n", b"\r\n") if b"\r\n" in data else LEGACY_GUIDANCE
     separator = b"\r\n\r\n" if b"\r\n" in data else b"\n\n"
     if enabled:
         if block in data:
             return
-        if START in data or END in data:
+        if legacy in data:
+            replacement = data.replace(legacy, block, 1)
+        elif START in data or END in data:
             raise ValueError(
                 f"Customized codex-async instructions in {path}. Review them before reinstalling."
             )
-        replacement = data + (separator if exists else b"") + block
-    elif block in data:
+        else:
+            replacement = data + (separator if exists else b"") + block
+    elif block in data or legacy in data:
+        if block not in data:
+            block = legacy
         if data == block:
             path.unlink()
             return

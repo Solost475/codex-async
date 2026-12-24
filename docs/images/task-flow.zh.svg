@@ -114,7 +114,7 @@
   <text x="700" y="326" class="heading">发送通知</text>
   <text x="140" y="352" class="note">返回任务 ID 和日志路径</text>
   <text x="420" y="352" class="note">保存退出码和通知事件</text>
-  <text x="700" y="352" class="note">附上耗时和日志摘要</text>
+  <text x="700" y="352" class="note">仅投递一条短回执</text>
   <text class="small" x="140" y="345">后台运行</text>
   <text class="small" x="420" y="345">记录结果</text>
   <text class="small" x="700" y="345">发送通知</text>

@@ -16,7 +16,7 @@ from codex_async import cli, handoff
 from codex_async.paths import get_db_path
 from codex_async.steps import read_plan, update_steps
 from codex_async.store import TaskStore
-from codex_async.wakeup import format_wakeup_message
+from codex_async.wakeup import format_result
 
 
 class LoginTests(unittest.TestCase):
@@ -106,7 +106,7 @@ class LoginTests(unittest.TestCase):
         self.store.record_task_finish("first", exit_code=2)
         events = self.store.recent_wakeup_events()
         self.assertEqual([e["thread_id"] for e in events], ["owner"])
-        message = format_wakeup_message(self.store, events)
+        message = format_result(self.store, events)
         self.assertIn("Login wait expired", message)
         self.assertNotIn("controls appeared", message)
         self.assertEqual(read_plan(self.store, thread_id="owner")["completed"], 0)
@@ -122,7 +122,7 @@ class LoginTests(unittest.TestCase):
             self.store.record_task_finish("once", exit_code=0)
         events = self.store.recent_wakeup_events()
         self.assertEqual(len(events), 1)
-        message = format_wakeup_message(self.store, events)
+        message = format_result(self.store, events)
         self.assertIn("Verify the account", message)
         self.assertNotIn("private browser data", message)
 

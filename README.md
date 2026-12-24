@@ -7,7 +7,7 @@
 `codex-async` 让 Codex CLI 和 Desktop 在后台运行长任务。**任务结束后，结果会自动送回原对话，Codex 可以接着执行下一步。**
 
 - 构建、测试或训练期间，Codex 可以结束当前回合，**省去轮询进度消耗的 token**。
-- **完整日志保存在本地**，对话里只显示退出码、耗时、摘要和日志路径。
+- **只汇报已验收的成果**。每个阶段用 ✅ 标记，全部完成后给一份总结。日志和本地路径按需查看。
 - 多个命令或子 Agent 可以并行运行，**全部结束后只唤醒一次**。
 - 需要你登录、保存文件或更改设置时，Codex 可以等到指定状态出现后自动继续，省去手动回复“好了”。
 
@@ -36,7 +36,7 @@
 启动后结束当前回合，等结果回来再告诉我 Python 版本和退出码。
 ```
 
-启动信息中的 `reactive wakeup armed` 表示已启用自动唤醒。随后，原对话会收到 Python 版本号和退出码 `0`。你也可以让 Codex 直接执行等效命令，Windows 上将 `python3` 换成 `python`。
+启动信息中的 `reactive wakeup armed` 表示已启用自动唤醒。Codex 收到内部回执后会在本地核实版本号和退出码，最后在原对话回答。你也可以让 Codex 直接执行等效命令，Windows 上将 `python3` 换成 `python`。
 
 ```bash
 codex-async run --wait-ms 0 --name python-version -- python3 --version
@@ -47,6 +47,14 @@ codex-async run --wait-ms 0 --name python-version -- python3 --version
 > 用 $codex-async 在后台跑项目的单元测试。完成后汇总通过和失败的数量，如果有失败，先定位原因再给出修复建议。
 
 Codex 通常会为命令设置 `CODEX_THREAD_ID`。从外部终端启动时，在 `--` 前加上 `--thread THREAD_ID` 指定目标对话。未指定对话时，任务仍会运行，结果保存在本地。
+
+### 阶段汇报
+
+Codex 默认静默处理启动、等待和后台回执。每个通过验收的阶段只汇报一次。
+
+> ✅ 构建产物已通过完整性检查
+
+最后一个阶段与整体结果合并为一份总结。失败时先尝试处理，确实需要你操作时才提前打断。需要排查时可以直接询问进度，或使用 `codex-async steps --history`。
 
 ## 手动安装
 
@@ -100,7 +108,7 @@ codex-async doctor
 | 长任务立即转后台 | `run --wait-ms 0` | 返回任务 ID 和日志路径。 |
 | 长时间运行时提醒一次 | `run --notify-timeout 1800` | 转后台 30 分钟后若仍在运行，提醒一次，任务继续执行。 |
 | 并行执行多个任务 | `batch --wake-mode all` | 默认等全部结束后汇总成功和失败。`each` 逐项通知，`none` 静默执行。 |
-| 委托子 Agent 审查代码 | `agent --role ... --prompt ...` | 独立的 `codex exec` 进程返回报告摘要和完整报告路径。 |
+| 委托子 Agent 审查代码 | `agent --role ... --prompt ...` | 独立的 `codex exec` 进程把报告保存在本地，供 Codex 验收。 |
 | 等你登录后继续 | `wait-login` | 目标页面和指定控件出现后，唤醒原对话核对登录状态。 |
 | 等你完成其他操作 | `wait-for` | 监听文件、进程、网页或窗口的变化，满足条件后通知一次。 |
 | 常驻开发服务器 | `run --daemon` | 立即转后台，关闭完成通知。 |
@@ -192,13 +200,13 @@ codex-async kill-batch BATCH_ID
 
 [监督进程](codex_async/supervisor.py) 调用操作系统的等待接口，进程退出时才返回。本地进程间通信负责启动、标准输入、取消和后台交接。[SQLite 存储层](codex_async/store.py) 在同一个事务里记录结果和待发事件。[分发器](codex_async/wakeup.py) 按对话协调投递，把相近时间完成的任务合并汇报。
 
-[原生客户端](codex_async/app_server.py) 通过 `codex app-server proxy` 调用 `turn/start.toolOutput`，将结果作为工具输出送回对话。空闲对话会被唤醒，正在执行的回合会收到排队的结果。[Codex App Server 文档](https://learn.chatgpt.com/docs/app-server)
+[原生客户端](codex_async/app_server.py) 通过 `codex app-server proxy` 调用 `turn/start.toolOutput`，将简短回执作为工具输出送回对话。空闲对话会被唤醒，正在执行的回合会收到排队的结果。[Codex App Server 文档](https://learn.chatgpt.com/docs/app-server)
 
-`CODEX_ASYNC_TRANSPORT` 默认为 `auto`。原生服务不可用或明确拒绝请求时，会回退到 `codex queue --resume`。也可以设为 `native` 或 `queue` 来指定投递方式。
+`CODEX_ASYNC_TRANSPORT` 默认为 `auto`。原生服务不可用或明确拒绝请求时，会回退到 `codex queue --resume`。也可以设为 `native` 或 `queue` 来指定投递方式。文字队列可能显示一行 `codex-async result NUMBER`。Codex 会在原对话中读取对应结果，你无需回复。只有显式使用 `--details` 才会在回执查询中显示日志片段和文件路径。
 
 ### 对话计划
 
-[Codex 技能](codex_async/skill_template/SKILL.md) 会为多阶段任务记录计划。客户端提供原生计划工具时优先使用它，其他情况下在对话里显示清单。同一步骤可以包含多次尝试。例如，构建命令退出后，Codex 可以先验证生成的安装包，再将构建步骤标记为完成。
+[Codex 技能](codex_async/skill_template/SKILL.md) 会为多阶段任务记录计划。一个步骤可以包含多次尝试。例如，构建命令退出后，Codex 会先验证安装包，再将构建步骤标记为完成。`update-steps --json` 返回的 `report.kind` 分别用 `silent`、`milestone` 和 `summary` 表示静默继续、汇报新成果和最终总结。
 
 | 计划状态 | 含义 |
 | --- | --- |

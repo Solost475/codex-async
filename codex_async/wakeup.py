@@ -249,9 +249,36 @@ def _event_summary(store: TaskStore, events: list[dict[str, Any]]) -> str:
     return msg
 
 
-def format_wakeup_message(store: TaskStore, events: list[dict[str, Any]]) -> str:
-    """Restore the same plan that launched each job, even after a new user request."""
-    summary = _event_summary(store, events)
+def format_wakeup_message(events: list[dict[str, Any]]) -> str:
+    """Keep both native and user-visible queue transports free of task data."""
+    return f"codex-async result {int(events[0]['event_id'])}"
+
+
+def _result_status(store: TaskStore, event: dict[str, Any]) -> str:
+    """Return enough information to choose the next check without opening logs."""
+    if event["batch_id"]:
+        batch = store.get_batch(event["batch_id"])
+        if not batch:
+            return "Unknown batch"
+        tasks = store.list_batch_tasks(batch["batch_id"])
+        succeeded = sum(t["status"] == "completed" for t in tasks)
+        return f"{batch['batch_id']} {batch['status']} ({succeeded}/{len(tasks)} succeeded)"
+    task = store.get_task(event["task_id"])
+    if not task:
+        return "Unknown task"
+    status = f"{task['task_id']} {task['kind']} {task['status']} exit={task['exit_code']}"
+    if task["kind"] in handoff.NAMES:
+        status += " " + handoff.outcome(task["kind"], task["exit_code"])
+    return status
+
+
+def format_result(store: TaskStore, events: list[dict[str, Any]], *, details: bool = False) -> str:
+    """Retrieve local results on demand. Always recheck the current plan revision."""
+    if details:
+        summary = _event_summary(store, events)
+    else:
+        lines = [f"{e['event_type']} {_result_status(store, e)}" for e in events]
+        summary, _ = truncate_text("\n".join(lines), max_chars=1300, keep="head_tail")
     plans = {}
     for event in events:
         job_id = event.get("batch_id") or event.get("task_id")
@@ -262,19 +289,18 @@ def format_wakeup_message(store: TaskStore, events: list[dict[str, Any]]) -> str
         plan = read_plan(store, job_id=job_id)
         if plan:
             plans[plan["plan_id"]] = render_plan(plan, limit=5)
-    if not plans:
-        return summary
-
     context = "\n".join(plans.values())
     context, _ = truncate_text(context, max_chars=1000, keep="head")
     continuation = (
-        "Check the result against the active step and latest user instructions. "
-        "Update steps after verification, then continue the next authorized action. "
-        "If blocked on other tasks, yield until their events arrive."
+        "Internal event. Continue silently after checking the outcome and latest instructions. "
+        "Report only verified milestones. Summarize once at the end. "
+        "Ask for input only when blocked."
     )
+    if not details:
+        continuation += f" For diagnostics: {format_wakeup_message(events)} --details"
     limit = SINGLE_WAKEUP_MAX_CHARS if len(events) == 1 and not events[0].get("batch_id") else MERGED_WAKEUP_MAX_CHARS
     summary, _ = truncate_text(summary, max_chars=limit - len(context) - len(continuation) - 4, keep="head")
-    return f"{summary}\n\n{context}\n{continuation}"
+    return "\n".join(part for part in (summary, context, continuation) if part)
 
 
 def deliver_codex_queue(
@@ -441,7 +467,7 @@ def flush_thread_wakeups(
             events = store.claim_pending_wakeups(thread_id, owner_token)
             if not events:
                 break
-            message = format_wakeup_message(store, events)
+            message = format_wakeup_message(events)
             status, attempts, receipt, error = _deliver(
                 events[0]["codex_bin"] or codex_bin, events[0]["codex_home"] or codex_home,
                 thread_id, message, audit_log,

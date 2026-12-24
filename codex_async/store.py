@@ -105,6 +105,12 @@ CREATE TABLE IF NOT EXISTS wakeup_events (
 
 CREATE INDEX IF NOT EXISTS idx_wakeup_thread_status ON wakeup_events(thread_id, status);
 
+CREATE TABLE IF NOT EXISTS delivery_members (
+    event_id INTEGER PRIMARY KEY REFERENCES wakeup_events(event_id),
+    receipt_id INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_receipt ON delivery_members(receipt_id);
+
 CREATE TABLE IF NOT EXISTS wakeup_leases (
     thread_id TEXT PRIMARY KEY,
     owner_token TEXT NOT NULL,
@@ -738,11 +744,30 @@ class TaskStore:
                 )
                 if not stale:
                     valid.append(dict(row))
-            if not valid:
+            if valid:
+                # A callback can arrive before the transport acknowledges delivery.
+                # Publish the exact group first, excluding interleaved or dropped events.
+                conn.executemany(
+                    "INSERT OR REPLACE INTO delivery_members(event_id,receipt_id) VALUES(?,?)",
+                    [(event["event_id"], valid[0]["event_id"]) for event in valid],
+                )
+            else:
                 # Closing the empty-queue/lease-release race prevents lost late arrivals.
                 conn.execute("DELETE FROM wakeup_leases WHERE thread_id=? AND owner_token=?",
                              (thread_id, owner_token))
             return valid
+
+    def delivery_events(self, thread_id: str, receipt_id: int) -> list[dict[str, Any]]:
+        """Resolve a receipt inside its originating thread without consuming it."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT e.* FROM delivery_members d JOIN wakeup_events e USING(event_id)
+                WHERE d.receipt_id=? AND e.thread_id=? ORDER BY e.event_id
+                """,
+                (receipt_id, thread_id),
+            )
+            return [dict(row) for row in rows]
 
     def finalize_wakeup_events(
         self, events: list[dict[str, Any]], *, status: str, attempts: int,

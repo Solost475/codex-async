@@ -32,7 +32,7 @@ from .proc import (
     send_control_request,
     terminate_process_tree,
 )
-from .steps import batch_steps, checklist, read_plan, render_plan, update_steps
+from .steps import batch_steps, checklist, read_plan, render_plan, update_with_report
 from .store import TERMINAL_TASK_STATUSES, TaskStore
 from .subagent import (
     create_and_launch_cmd_task,
@@ -40,7 +40,12 @@ from .subagent import (
     launch_supervisor_for_task,
     prepare_subagent_task,
 )
-from .wakeup import flush_thread_wakeups, probe_daemon_status
+from .wakeup import flush_thread_wakeups, format_result, probe_daemon_status
+
+_YIELD = (
+    "End the turn when blocked on this work. Skip launch and wait announcements. "
+    "Handle codex-async result receipts internally, without acknowledging them."
+)
 
 
 def _reconcile_task(store: TaskStore, task: dict[str, Any]) -> dict[str, Any]:
@@ -67,10 +72,12 @@ def _resolve_thread_id(explicit: Optional[str]) -> Optional[str]:
 
 
 def _emit(data: Any, as_json: bool, human_text: str) -> None:
-    if as_json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
-    else:
-        print(human_text)
+    text = json.dumps(data, ensure_ascii=False, indent=2) if as_json else human_text
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        # Windows pipes can default to a legacy code page without the green check.
+        sys.stdout.buffer.write((text + "\n").encode("utf-8"))
 
 
 def _attach_plan(store: TaskStore, payload: dict[str, Any], lines: list[str]) -> None:
@@ -228,9 +235,9 @@ def _submit(
             f"note: daemon running independently. Use `codex-async logs {cur['task_id']}` to inspect or `codex-async kill {cur['task_id']}` to stop."
         )
     elif wakeup_enabled:
-        lines.append(
-            "action_required: END YOUR TURN NOW and wait passively. Do NOT sleep or poll. You will be automatically woken when this task finishes."
-        )
+        if wait_config:
+            lines.append("Give the user only the instruction needed to complete their action.")
+        lines.append(_YIELD)
     _emit(payload, args.json, "\n".join(lines))
     return 0
 
@@ -329,9 +336,7 @@ def _cmd_agent(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> i
     ]
     _attach_plan(store, payload, lines)
     if wakeup_enabled:
-        lines.append(
-            "action_required: END YOUR TURN NOW (or dispatch remaining parallel work first, then end your turn). Do NOT poll. You will be woken automatically with the subagent's summary."
-        )
+        lines.append(_YIELD)
     _emit(payload, args.json, "\n".join(lines))
     return 0
 
@@ -405,12 +410,8 @@ def _cmd_batch(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> i
         extra = f" report={t['last_message_path']}" if t["last_message_path"] else ""
         lines.append(f"  - {t['task_id']} [{t['kind']}:{label}] log={t['log_path']}{extra}")
     _attach_plan(store, payload, lines)
-    if batch["wake_mode"] == "all":
-        lines.append(
-            "action_required: END YOUR TURN NOW and wait passively. Do NOT poll. You will receive ONE aggregated wakeup when the batch completes."
-        )
-    elif batch["wake_mode"] == "each":
-        lines.append("End the turn. Each task can wake this thread with updated batch progress.")
+    if batch["wake_mode"] != "none":
+        lines.append(_YIELD)
     _emit(payload, args.json, "\n".join(lines))
     return 0
 
@@ -481,12 +482,26 @@ def _cmd_recover(args: argparse.Namespace, store: TaskStore, state_dir: Path) ->
     return 0 if ok else 1
 
 
+def _cmd_result(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
+    thread = _resolve_thread_id(args.thread)
+    if not thread:
+        raise ValueError("Use the original Codex thread or pass --thread.")
+    events = store.delivery_events(thread, args.receipt)
+    if not events:
+        raise ValueError("Unknown receipt in this thread. Check the original state directory.")
+    printout = format_result(store, events, details=args.details)
+    _emit({"receipt": args.receipt, "result": printout}, args.json, printout)
+    return 0
+
+
 def _cmd_update_steps(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
     thread = _resolve_thread_id(args.thread)
     spec = sys.stdin.read() if args.spec == "-" else Path(args.spec).read_text(encoding="utf-8")
-    plan_id = update_steps(store, thread, json.loads(spec), new=args.new, after=args.after)
+    plan_id, report = update_with_report(store, thread, json.loads(spec), new=args.new, after=args.after)
     plan = read_plan(store, plan_id=plan_id)
-    _emit(plan, args.json, render_plan(plan))
+    plan["report"] = report
+    header = f"{plan_id} r{plan['revision']} | {plan['state']} | {report['kind']}"
+    _emit(plan, args.json, "\n".join([header, *report["lines"]]))
     return 0
 
 
@@ -847,6 +862,12 @@ def build_parser() -> argparse.ArgumentParser:
     recover.add_argument("--thread", help="Owner thread (default: CODEX_THREAD_ID)")
     recover.add_argument("--json", action="store_true")
 
+    result = sub.add_parser("result", help="Read a local receipt for this conversation")
+    result.add_argument("receipt", type=int)
+    result.add_argument("--thread", help="Owner thread (default: CODEX_THREAD_ID)")
+    result.add_argument("--details", action="store_true", help="Include bounded diagnostics and log excerpts")
+    result.add_argument("--json", action="store_true")
+
     update = sub.add_parser("update-steps", help="Record a full conversation plan snapshot")
     update.add_argument("--spec", default="-", help="JSON file, defaults to stdin")
     update.add_argument("--new", action="store_true", help="Start a separate plan in this thread")
@@ -933,6 +954,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "steps": _cmd_steps,
         "update-steps": _cmd_update_steps,
         "recover": _cmd_recover,
+        "result": _cmd_result,
         "logs": _cmd_logs,
         "send-input": _cmd_send_input,
         "kill": _cmd_kill,

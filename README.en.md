@@ -7,7 +7,7 @@
 `codex-async` runs long jobs in the background for Codex CLI and Desktop. **When a job finishes, the result returns to the original conversation so Codex can continue with the next step.**
 
 - Codex can end its turn during builds, tests, or training runs, **saving the tokens spent on repeated progress checks**.
-- **Full logs stay local.** The conversation receives the exit code, elapsed time, a short summary, and the log path.
+- **Only verified milestones are reported.** Each gets a ✅, followed by one summary when the work is complete. Logs and local paths are available on demand.
 - Run multiple commands or subagents in parallel and **wake the conversation once** when they all finish.
 - When you need to sign in, save a file, or change a setting, Codex can detect the result and resume without a “done” reply.
 
@@ -36,7 +36,7 @@ Use $codex-async to check my Python version in the background with --wait-ms 0.
 End the turn after launch. When the result arrives, report the Python version and exit code.
 ```
 
-Look for `reactive wakeup armed` in the launch output. The original conversation should then receive the Python version and exit code `0`. You can also ask Codex to run the equivalent command directly. On Windows, replace `python3` with `python`.
+Look for `reactive wakeup armed` in the launch output. Codex receives an internal receipt, checks the Python version and exit code locally, then answers in the original conversation. You can also ask Codex to run the equivalent command directly. On Windows, replace `python3` with `python`.
 
 ```bash
 codex-async run --wait-ms 0 --name python-version -- python3 --version
@@ -47,6 +47,14 @@ For project work, include the follow-up action in your request.
 > Use $codex-async to run this project's unit tests in the background. Report how many passed and failed. If any failed, identify the cause and suggest a fix.
 
 Codex normally supplies `CODEX_THREAD_ID` to its shell. From an external terminal, add `--thread THREAD_ID` before `--` to target an existing conversation. With no target thread, the job still runs and records its result locally.
+
+### Milestone reports
+
+Codex handles launches, waiting and background receipts quietly by default. Each verified milestone gets a single short update.
+
+> ✅ Build artifacts passed integrity checks
+
+The last milestone goes into one overall summary. Codex attempts recovery before interrupting you for a blocker that needs your input. Ask for progress at any time or inspect `codex-async steps --history`.
 
 ## Manual installation
 
@@ -100,7 +108,7 @@ codex-async doctor
 | Start a long job immediately | `run --wait-ms 0` | The caller gets a task ID and log path. |
 | Get one progress reminder | `run --notify-timeout 1800` | If the job is still running 30 minutes after handoff, Codex gets one reminder. The job keeps running. |
 | Run independent jobs | `batch --wake-mode all` | By default, one summary covers all successes and failures. Choose `each` for individual results or `none` for silent execution. |
-| Delegate a code review | `agent --role ... --prompt ...` | A separate `codex exec` process returns a report excerpt and the full report path. |
+| Delegate a code review | `agent --role ... --prompt ...` | A separate `codex exec` process saves the report locally for Codex to review. |
 | Continue after sign-in | `wait-login` | The original thread wakes to verify the session when the target page and controls appear. |
 | Continue after another user action | `wait-for` | Send one notification when a file, process, page or window meets the condition. |
 | Keep a dev server running | `run --daemon` | The server detaches immediately with completion notifications disabled. |
@@ -192,13 +200,13 @@ codex-async kill-batch BATCH_ID
 
 The [supervisor](codex_async/supervisor.py) waits for process exit through the operating system. Local IPC handles startup, stdin, cancellation, and the handoff to background execution. The [SQLite store](codex_async/store.py) records results and pending events in one transaction. The [dispatcher](codex_async/wakeup.py) coordinates delivery per thread and combines nearby completions.
 
-The [native client](codex_async/app_server.py) sends `turn/start.toolOutput` through `codex app-server proxy` to deliver results as tool output. An idle conversation resumes, and an active turn can receive the queued result. [Codex App Server reference](https://learn.chatgpt.com/docs/app-server)
+The [native client](codex_async/app_server.py) sends a short receipt as tool output via `turn/start.toolOutput` through `codex app-server proxy`. An idle conversation resumes, and an active turn can receive the queued result. [Codex App Server reference](https://learn.chatgpt.com/docs/app-server)
 
-`CODEX_ASYNC_TRANSPORT` defaults to `auto`. If the native service is unavailable or explicitly rejects the request, delivery falls back to `codex queue --resume`. Set it to `native` or `queue` to choose a transport explicitly.
+`CODEX_ASYNC_TRANSPORT` defaults to `auto`. If the native service is unavailable or explicitly rejects the request, delivery falls back to `codex queue --resume`. Set it to `native` or `queue` to choose a transport explicitly. The text queue may show a single `codex-async result NUMBER` line. Codex reads it in the original thread without needing a reply from you. Add `--details` to the lookup to include log excerpts and file paths.
 
 ### Conversation plans
 
-The [Codex skill](codex_async/skill_template/SKILL.md) records a plan for multi-stage work. It uses the host’s plan tool when available and otherwise shows a checklist in chat. A step can span several attempts. For example, after a build exits, Codex can verify the package before marking the build step complete.
+The [Codex skill](codex_async/skill_template/SKILL.md) records a plan for multi-stage work. A step can span several attempts. For example, after a build exits, Codex verifies the package before marking the build step complete. The `report.kind` field in `update-steps --json` uses `silent`, `milestone` and `summary` to signal quiet continuation, a new verified outcome and a final summary respectively.
 
 | Plan state | Meaning |
 | --- | --- |

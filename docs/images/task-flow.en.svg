@@ -114,7 +114,7 @@
   <text x="700" y="326" class="heading">Send notification</text>
   <text x="140" y="352" class="note">Job ID and log path</text>
   <text x="420" y="352" class="note">Exit code and event</text>
-  <text x="700" y="352" class="note">Duration and log tail</text>
+  <text x="700" y="352" class="note">One short receipt</text>
   <text class="small" x="140" y="345">Background</text>
   <text class="small" x="420" y="345">Save result</text>
   <text class="small" x="700" y="345">Notify</text>

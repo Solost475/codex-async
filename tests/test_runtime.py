@@ -12,9 +12,9 @@ from unittest import mock
 
 from codex_async import app_server
 from codex_async.paths import get_db_path
-from codex_async.steps import read_plan, update_steps
+from codex_async.steps import read_plan, update_steps, update_with_report
 from codex_async.store import TaskStore
-from codex_async.wakeup import _deliver, flush_thread_wakeups, format_wakeup_message
+from codex_async.wakeup import _deliver, flush_thread_wakeups, format_result
 
 
 class PlanRuntimeTests(unittest.TestCase):
@@ -74,7 +74,7 @@ class PlanRuntimeTests(unittest.TestCase):
         )
         self.store.record_task_finish("late", exit_code=0)
         self.assertTrue(read_plan(self.store, job_id="late")["superseded"])
-        text = format_wakeup_message(self.store, self.store.recent_wakeup_events())
+        text = format_result(self.store, self.store.recent_wakeup_events())
         self.assertIn("Check data", text)
         self.assertIn("older plan", text)
         self.assertNotIn("New work", text)
@@ -147,6 +147,55 @@ class PlanRuntimeTests(unittest.TestCase):
         self.assertEqual(self.store.recover_events("owner", lambda pid: True), {})
         self.assertEqual(self.store.recover_events("owner", lambda pid: False), {"uncertain": 1})
         self.assertEqual(self.store.recover_events("owner", lambda pid: False), {"uncertain": 1})
+
+    def test_only_newly_verified_steps_report_and_summary_is_once_per_plan(self) -> None:
+        def save():
+            return update_with_report(self.store, "owner", self.plan, new=False, after=None)[1]
+
+        self.task("preflight")
+        self.store.record_task_finish("preflight", exit_code=0)
+        self.assertEqual(save(), {"kind": "silent", "lines": []})
+        self.plan[0]["status"] = "done"
+        self.plan[1]["status"] = "in_progress"
+        self.assertEqual(save(), {"kind": "milestone", "lines": ["✅ Check data"]})
+        self.assertEqual(save()["kind"], "silent")
+        self.plan[0]["status"] = "in_progress"
+        self.assertEqual(save()["kind"], "silent")
+        self.plan[0]["status"] = "done"
+        self.assertEqual(save()["kind"], "silent")
+        self.plan[1]["status"] = "done"
+        self.assertEqual(save(), {"kind": "summary", "lines": ["✅ Evaluate"]})
+        self.assertEqual(save()["kind"], "silent")
+
+    def test_native_receipt_resolves_before_ack_and_never_transmits_logs(self) -> None:
+        (self.root / "output.log").write_text("sensitive marker")
+        for name in ("one", "two"):
+            self.task(name)
+            self.store.record_task_finish(name, exit_code=0)
+        self.task("other", thread_id="someone-else")
+        self.store.record_task_finish("other", exit_code=0)
+
+        def accept(thread_id, message):
+            self.assertEqual(thread_id, "owner")
+            self.assertRegex(message, r"^codex-async result [0-9]+$")
+            receipt = int(message.split()[-1])
+            events = self.store.delivery_events(thread_id, receipt)
+            self.assertEqual([e["task_id"] for e in events], ["one", "two"])
+            self.assertEqual(self.store.delivery_events("someone-else", receipt), [])
+            self.assertNotIn("sensitive marker", format_result(self.store, events))
+            self.assertIn("sensitive marker", format_result(self.store, events, details=True))
+            return "turn-id"
+
+        with (
+            mock.patch.dict(os.environ, {"CODEX_ASYNC_TRANSPORT": "native"}),
+            mock.patch("codex_async.wakeup.app_server.connect") as connect,
+        ):
+            deliver = connect.return_value.__enter__.return_value.deliver
+            deliver.side_effect = accept
+            self.assertTrue(flush_thread_wakeups(
+                self.store, self.root, thread_id="owner", codex_bin="codex", codex_home=None, debounce_sec=0
+            ))
+            self.assertEqual(deliver.call_count, 1)
 
 
 class NativeTransportTests(unittest.TestCase):

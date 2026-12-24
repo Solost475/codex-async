@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 from codex_async.paths import _is_windows_interop_path, get_db_path, read_bounded_log
 from codex_async.proc import is_pid_alive
 from codex_async.store import TaskStore
+from codex_async.wakeup import format_result
 
 FAKE_CODEX_SCRIPT = textwrap.dedent(
     """\
@@ -163,6 +164,13 @@ class CodexAsyncTestCase(unittest.TestCase):
             self.fail(f"CLI failed ({res.returncode}): {cmd}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         return res
 
+    def receipt_details(self, wakeup: dict) -> str:
+        self.assertRegex(wakeup["message"], r"^codex-async result [0-9]+$")
+        store = TaskStore(get_db_path(self.state_dir))
+        events = store.delivery_events(wakeup["thread"], int(wakeup["message"].split()[-1]))
+        self.assertTrue(events)
+        return format_result(store, events, details=True)
+
     def read_wakeups(self) -> list[dict]:
         if not self.fake_log.exists():
             return []
@@ -242,9 +250,9 @@ class CodexAsyncTestCase(unittest.TestCase):
         self.assertEqual(len(wakeups), 1)
         self.assertEqual(wakeups[0]["thread"], "thread-ok")
         self.assertTrue(wakeups[0]["resume"])
-        self.assertIn(data["task_id"], wakeups[0]["message"])
-        self.assertIn("exit_code: 0", wakeups[0]["message"])
-        self.assertIn("DONE_OK_MARKER", wakeups[0]["message"])
+        self.assertIn(data["task_id"], self.receipt_details(wakeups[0]))
+        self.assertIn("exit_code: 0", self.receipt_details(wakeups[0]))
+        self.assertIn("DONE_OK_MARKER", self.receipt_details(wakeups[0]))
 
         # Failure case
         res2 = self.run_cli(
@@ -266,9 +274,9 @@ class CodexAsyncTestCase(unittest.TestCase):
         self.assertEqual(len(wakeups), 2)
         w2 = wakeups[1]
         self.assertEqual(w2["thread"], "thread-fail")
-        self.assertIn(data2["task_id"], w2["message"])
-        self.assertIn("status: failed | exit_code: 42", w2["message"])
-        self.assertIn("BOOM_ERR", w2["message"])
+        self.assertIn(data2["task_id"], self.receipt_details(w2))
+        self.assertIn("status: failed | exit_code: 42", self.receipt_details(w2))
+        self.assertIn("BOOM_ERR", self.receipt_details(w2))
 
     def test_03_kill_suppresses_ghost_wakeup_and_kills_child_tree(self) -> None:
         grandchild_pid_file = self.tmp_dir / "grandchild.pid"
@@ -363,7 +371,7 @@ class CodexAsyncTestCase(unittest.TestCase):
         time.sleep(1.0)
         wakeups = self.read_wakeups()
         self.assertEqual(len(wakeups), 1, f"Expected 1 coalesced wakeup, got {len(wakeups)}: {wakeups}")
-        msg = wakeups[0]["message"]
+        msg = self.receipt_details(wakeups[0])
         self.assertIn("3 background events coalesced", msg)
         for tid in tids:
             self.assertIn(tid, msg)
@@ -391,8 +399,15 @@ class CodexAsyncTestCase(unittest.TestCase):
         task_id = json.loads(res.stdout)["task_id"]
         wakeups = self.wait_for_wakeups(1)
         self.assertEqual(len(wakeups), 1)
-        msg = wakeups[0]["message"]
-        self.assertLessEqual(len(msg), 2500, "Wakeup message exceeded context cap")
+        msg = self.receipt_details(wakeups[0])
+        self.assertLessEqual(len(msg), 2500, "Explicit diagnostic output exceeded context cap")
+        receipt = wakeups[0]["message"].split()[-1]
+        summary = self.run_cli("result", receipt, thread_id="thread-trunc", check=True)
+        self.assertIn(task_id, summary.stdout)
+        self.assertNotIn("FINAL_MARKER_9999", summary.stdout)
+        self.assertNotIn(str(self.state_dir), summary.stdout)
+        self.assertNotIn(str(self.state_dir), wakeups[0]["message"])
+        self.assertNotEqual(self.run_cli("result", receipt, thread_id="other").returncode, 0)
         self.assertNotIn("\x1b[", msg, "ANSI escape sequences should be stripped")
         self.assertIn("FINAL_MARKER_9999", msg)
 
@@ -438,7 +453,7 @@ class CodexAsyncTestCase(unittest.TestCase):
 
         wakeups = self.wait_for_wakeups(1)
         self.assertEqual(len(wakeups), 1)
-        self.assertIn("RECEIVED:confirm-yes", wakeups[0]["message"])
+        self.assertIn("RECEIVED:confirm-yes", self.receipt_details(wakeups[0]))
 
     def test_08_notify_timeout_reminder_and_exit_wakeup(self) -> None:
         res = self.run_cli(
@@ -461,11 +476,11 @@ class CodexAsyncTestCase(unittest.TestCase):
         task_id = json.loads(res.stdout)["task_id"]
         wakeups = self.wait_for_wakeups(2, timeout=12.0)
         self.assertEqual(len(wakeups), 2, f"Expected reminder + exit wakeup, got {wakeups}")
-        self.assertIn("[codex-async reminder]", wakeups[0]["message"])
-        self.assertIn("working...", wakeups[0]["message"])
-        self.assertIn(task_id, wakeups[0]["message"])
-        self.assertIn("[codex-async wakeup]", wakeups[1]["message"])
-        self.assertIn("all-done", wakeups[1]["message"])
+        self.assertIn("[codex-async reminder]", self.receipt_details(wakeups[0]))
+        self.assertIn("working...", self.receipt_details(wakeups[0]))
+        self.assertIn(task_id, self.receipt_details(wakeups[0]))
+        self.assertIn("[codex-async wakeup]", self.receipt_details(wakeups[1]))
+        self.assertIn("all-done", self.receipt_details(wakeups[1]))
 
     def test_09_manual_status_consumption_suppresses_pending_wakeup(self) -> None:
         res = self.run_cli(
@@ -514,7 +529,7 @@ class CodexAsyncTestCase(unittest.TestCase):
         self.assertEqual(adata["mode"], "async_subagent")
         wakeups = self.wait_for_wakeups(1)
         self.assertEqual(len(wakeups), 1)
-        wmsg = wakeups[0]["message"]
+        wmsg = self.receipt_details(wakeups[0])
         self.assertIn("Background subagent finished", wmsg)
         self.assertIn("Security Reviewer", wmsg)
         self.assertIn("SUBAGENT_DONE prompt=Audit auth module leaked_thread=None", wmsg)
@@ -547,7 +562,7 @@ class CodexAsyncTestCase(unittest.TestCase):
         time.sleep(0.8)
         wakeups = self.read_wakeups()
         self.assertEqual(len(wakeups), 2, f"Expected exactly 1 batch wakeup (total 2), got {len(wakeups)}")
-        bmsg = wakeups[1]["message"]
+        bmsg = self.receipt_details(wakeups[1])
         self.assertIn(batch_id, bmsg)
         self.assertIn("3/3 succeeded", bmsg)
         self.assertIn("3/3 steps", bmsg)
@@ -601,18 +616,22 @@ class CodexAsyncTestCase(unittest.TestCase):
         self.assertEqual(progress["state"], "ready_for_review")
         wakeups = self.wait_for_wakeups(1)
         self.assertEqual(len(wakeups), 1)
-        self.assertIn(first["plan_id"], wakeups[0]["message"])
-        self.assertIn("0/2 steps", wakeups[0]["message"])
-        self.assertIn("READY", wakeups[0]["message"])
+        self.assertIn(first["plan_id"], self.receipt_details(wakeups[0]))
+        self.assertIn("0/2 steps", self.receipt_details(wakeups[0]))
+        self.assertIn("READY", self.receipt_details(wakeups[0]))
 
         # Only the resuming agent can accept the result and advance the plan.
         steps[0]["status"] = "done"
         steps[1]["status"] = "in_progress"
-        self.run_cli("update-steps", "--after", str(first["revision"]), stdin_text=json.dumps(steps), check=True)
+        advance = self.run_cli("update-steps", "--after", str(first["revision"]), stdin_text=json.dumps(steps), check=True)
+        self.assertEqual(advance.stdout.splitlines()[1:], ["✅ Prepare"])
         second = self.run_cli("run", "--json", "--", sys.executable, "-c", "print('OK')", check=True)
         self.assertEqual(json.loads(second.stdout)["mode"], "sync")
         steps[1]["status"] = "done"
-        self.run_cli("update-steps", stdin_text=json.dumps(steps), check=True)
+        completed = self.run_cli("update-steps", "--json", stdin_text=json.dumps(steps), check=True)
+        self.assertEqual(json.loads(completed.stdout)["report"], {"kind": "summary", "lines": ["✅ Check"]})
+        repeated = self.run_cli("update-steps", "--json", stdin_text=json.dumps(steps), check=True)
+        self.assertEqual(json.loads(repeated.stdout)["report"], {"kind": "silent", "lines": []})
         final = json.loads(self.run_cli("steps", "--history", "--json", check=True).stdout)
         self.assertEqual((final["state"], final["completed"]), ("fully_idle", 2))
         self.assertEqual([t["consumed_by"] for t in final["tasks"]], ["wakeup", "sync"])
@@ -651,8 +670,8 @@ class CodexAsyncTestCase(unittest.TestCase):
         path.with_suffix(".part").replace(path)
         events = self.wait_for_wakeups(1)
         self.assertEqual(len(events), 1)
-        self.assertIn("File save", events[0]["message"])
-        self.assertIn("ready_for_review", events[0]["message"])
+        self.assertIn("File save", self.receipt_details(events[0]))
+        self.assertIn("ready_for_review", self.receipt_details(events[0]))
         task = self.wait_for_task_terminal(job["task_id"])
         self.assertEqual(task["exit_code"], 0)
         for private in (path.name, "private file contents"):
@@ -665,7 +684,7 @@ class CodexAsyncTestCase(unittest.TestCase):
             "wait-for", "--file", str(path), "--timeout", "1", "--json", check=True
         ).stdout)
         (self.tmp_dir / "unrelated").write_text("other", encoding="utf-8")
-        self.assertIn("Wait expired", self.wait_for_wakeups(1)[0]["message"])
+        self.assertIn("Wait expired", self.receipt_details(self.wait_for_wakeups(1)[0]))
         self.assertEqual(self.wait_for_task_terminal(job["task_id"])["exit_code"], 2)
 
     def test_cancel_observation_then_wait_for_process_exit(self) -> None:
@@ -679,9 +698,9 @@ class CodexAsyncTestCase(unittest.TestCase):
                 child.communicate(b"exit\n", timeout=5)
                 events = self.wait_for_wakeups(1)
                 self.assertEqual(len(events), 1)
-                self.assertIn(second["task_id"], events[0]["message"])
-                self.assertNotIn(first["task_id"], events[0]["message"])
-                self.assertIn("Verify its outcome", events[0]["message"])
+                self.assertIn(second["task_id"], self.receipt_details(events[0]))
+                self.assertNotIn(first["task_id"], self.receipt_details(events[0]))
+                self.assertIn("Verify its outcome", self.receipt_details(events[0]))
             finally:
                 if child.poll() is None:
                     child.kill()
