@@ -6,13 +6,14 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from codex_async import app_server
+from codex_async import app_server, card
 from codex_async.paths import get_db_path
-from codex_async.steps import read_plan, update_steps, update_with_report
+from codex_async.steps import inspect_plan, read_plan, update_steps, update_with_report, wait_for_change
 from codex_async.store import TaskStore
 from codex_async.wakeup import _deliver, flush_thread_wakeups, format_result
 
@@ -67,18 +68,89 @@ class PlanRuntimeTests(unittest.TestCase):
 
     def test_late_results_preserve_owner_and_original_plan(self) -> None:
         self.task("late")
+        original_path = read_plan(self.store, job_id="late")["current_report_path"]
         self.task("unrelated", thread_id="other")
         self.assertIsNone(read_plan(self.store, job_id="unrelated"))
         update_steps(
             self.store, "owner", [{"title": "New work", "status": "in_progress"}], new=True, after=None
         )
         self.store.record_task_finish("late", exit_code=0)
+        current = read_plan(self.store, thread_id="owner")
+        self.assertEqual(current["current_report_path"], original_path)
+        self.assertIn("New work", Path(original_path).read_text(encoding="utf-8"))
         self.assertTrue(read_plan(self.store, job_id="late")["superseded"])
         text = format_result(self.store, self.store.recent_wakeup_events())
         self.assertIn("Check data", text)
         self.assertIn("older plan", text)
         self.assertNotIn("New work", text)
         self.assertIsNone(read_plan(self.store, thread_id="other", plan_id=self.plan_id))
+
+    def test_report_follows_process_failure_and_retry_in_place(self) -> None:
+        self.task("test")
+        self.store.mark_task_running("test", supervisor_pid=os.getpid(), child_pid=os.getpid())
+        running = inspect_plan(self.store, thread_id="owner")
+        path = Path(running["report_path"])
+        self.assertIn("running · active=1", path.read_text(encoding="utf-8"))
+        finish = threading.Timer(0.15, self.store.record_task_finish, args=("test",), kwargs={"exit_code": 7})
+        finish.start()
+        try:
+            failed = wait_for_change(self.store, running, timeout=3)
+        finally:
+            finish.join()
+        self.assertEqual((failed["state"], failed["health"]), ("blocked", "failed"))
+        self.assertEqual(failed["revision"], running["revision"])
+        for file in [path, Path(running["current_report_path"])]:
+            content = file.read_text(encoding="utf-8")
+            self.assertIn("❌ Check data", content)
+            self.assertIn("exit=7", content)
+            self.assertNotIn("private argument", content)
+        self.task("retry")
+        self.store.record_task_finish("retry", exit_code=0)
+        self.assertIn("🔍 Check data", path.read_text(encoding="utf-8"))
+        self.assertEqual(self.store.get_task("test")["wakeup_status"], "queued")
+        self.assertEqual(read_plan(self.store, thread_id="owner")["completed"], 0)
+
+    def test_disconnected_supervisor_with_live_child_is_distinct_from_stopped(self) -> None:
+        self.task("lost")
+        self.store.mark_task_running("lost", supervisor_pid=-1, child_pid=os.getpid())
+        plan = inspect_plan(self.store, thread_id="owner")
+        self.assertEqual(plan["health"], "supervisor_lost")
+        self.assertEqual(plan["active_tasks"], ["lost"])
+        self.store.mark_task_running("lost", supervisor_pid=-1, child_pid=-1)
+        stopped = inspect_plan(self.store, thread_id="owner")
+        self.assertEqual(stopped["health"], "orphaned")
+        self.assertEqual(stopped["active_tasks"], [])
+        self.assertEqual(self.store.get_task("lost")["wakeup_status"], "queued")
+        self.assertIn("orphaned", Path(plan["report_path"]).read_text(encoding="utf-8"))
+
+    def test_live_card_waits_for_changes_and_keeps_diagnostics_local(self) -> None:
+        self.task("sensitive name")
+        self.store.mark_task_running("sensitive name", supervisor_pid=os.getpid(), child_pid=os.getpid())
+        args = {"plan_id": self.plan_id}
+        initial = card.tool_result(self.store, {"name": "show_progress", "arguments": args})
+        frame = initial["structuredContent"]
+        self.assertEqual(frame["health"], "running")
+        self.assertNotIn("sensitive name", json.dumps(initial))
+        self.assertNotIn("private argument", json.dumps(initial))
+        self.assertNotIn("report_path", json.dumps(initial))
+        self.assertNotIn("log_path", json.dumps(initial))
+        args["version"] = frame["version"]
+        self.store.record_task_finish("sensitive name", exit_code=3)
+        with mock.patch("codex_async.card.wait_for_change") as wait:
+            changed = card.tool_result(self.store, {"name": "await_progress", "arguments": args})
+            wait.assert_not_called()
+        error = changed["structuredContent"]
+        self.assertEqual((error["health"], error["last_error_exit"]), ("failed", 3))
+        self.assertNotEqual(frame["version"], error["version"])
+        with mock.patch("codex_async.wakeup._deliver", return_value=("failed", 1, {}, "offline")):
+            flush_thread_wakeups(
+                self.store, self.root, thread_id="owner", codex_bin=None, codex_home=None, debounce_sec=0
+            )
+        pending = card.tool_result(self.store, {"name": "show_progress", "arguments": args})
+        self.assertEqual(pending["structuredContent"]["delivery_issue"], "failed")
+        self.assertIn("wakeup=failed", Path(read_plan(self.store, plan_id=self.plan_id)["report_path"]).read_text(encoding="utf-8"))
+        with self.assertRaises(ValueError):
+            card.tool_result(self.store, {"name": "show_progress", "arguments": {"plan_id": ""}})
 
     def test_abandoned_handoff_and_failed_delivery_recover_once(self) -> None:
         self.task("abandoned", sync_active=True)
@@ -148,6 +220,23 @@ class PlanRuntimeTests(unittest.TestCase):
         self.assertEqual(self.store.recover_events("owner", lambda pid: False), {"uncertain": 1})
         self.assertEqual(self.store.recover_events("owner", lambda pid: False), {"uncertain": 1})
 
+    def test_recovery_omits_reviewed_exits_but_preserves_the_next_step(self) -> None:
+        self.task("first")
+        self.store.record_task_finish("first", exit_code=0)
+        with mock.patch("codex_async.wakeup._deliver", return_value=("failed", 1, {}, "offline")):
+            flush_thread_wakeups(
+                self.store, self.root, thread_id="owner", codex_bin=None, codex_home=None, debounce_sec=0
+            )
+        self.plan[0]["status"] = "done"
+        update_steps(self.store, "owner", self.plan, new=False, after=None)
+        self.task("second")
+        self.store.record_task_finish("second", exit_code=1)
+        self.store.recover_events("owner", lambda pid: False)
+        self.assertTrue(self.store.try_acquire_wakeup_lease("owner", "worker", 123))
+        events = self.store.claim_pending_wakeups("owner", "worker")
+        self.assertEqual([e["task_id"] for e in events], ["second"])
+        self.assertEqual(self.store.get_task("first")["wakeup_status"], "suppressed_reviewed")
+
     def test_verified_steps_are_silent_and_summary_is_once_per_plan(self) -> None:
         def save():
             return update_with_report(self.store, "owner", self.plan, new=False, after=None)[1]
@@ -166,6 +255,19 @@ class PlanRuntimeTests(unittest.TestCase):
         self.plan[1]["status"] = "done"
         self.assertEqual(save(), {"kind": "summary", "lines": ["✅ Check data", "✅ Evaluate"]})
         self.assertEqual(save()["kind"], "silent")
+        late = format_result(self.store, self.store.recent_wakeup_events())
+        self.assertIn("end quietly", late)
+        self.assertNotIn("Summarize", late)
+
+    def test_failed_parallel_worker_remains_visible_when_its_sibling_succeeds(self) -> None:
+        self.task("first")
+        self.task("second")
+        self.store.record_task_finish("first", exit_code=9)
+        partly = read_plan(self.store, thread_id="owner")
+        self.assertEqual((partly["active_tasks"], partly["failed_attempts"]), (["second"], 1))
+        self.store.record_task_finish("second", exit_code=0)
+        final = read_plan(self.store, thread_id="owner")
+        self.assertEqual((final["health"], final["last_error_exit"]), ("failed", 9))
 
     def test_native_receipt_resolves_before_ack_and_never_transmits_logs(self) -> None:
         (self.root / "output.log").write_text("sensitive marker")
@@ -231,17 +333,35 @@ class NativeTransportTests(unittest.TestCase):
         self.assertEqual(client.call("initialize", {}), {})
 
     @mock.patch.dict(os.environ, {"CODEX_ASYNC_TRANSPORT": "auto"})
-    @mock.patch("codex_async.wakeup.get_daemon_socket_path")
     @mock.patch("codex_async.wakeup.deliver_codex_queue")
     @mock.patch("codex_async.wakeup.app_server.connect")
-    def test_fallback_only_before_acceptance(self, connect, queue, socket_path) -> None:
-        socket_path.return_value.exists.return_value = True
+    def test_text_messages_require_explicit_opt_in(self, connect, queue) -> None:
         client = connect.return_value.__enter__.return_value
         queue.return_value = (True, 1, "warning: failed to resume")
-        client.deliver.side_effect = app_server.Rejected("unsupported")
         with tempfile.TemporaryDirectory() as tmp:
             args = ("codex", tmp, "thread", "message", Path(tmp) / "audit.log")
-            self.assertEqual(_deliver(*args)[0], "queued_only")
+            client.deliver.side_effect = app_server.Rejected("unsupported")
+            self.assertEqual(_deliver(*args)[0], "failed")
+            self.assertTrue(connect.call_args.kwargs["autostart"])
             client.deliver.side_effect = app_server.Unconfirmed("no reply")
             self.assertEqual(_deliver(*args)[0], "uncertain")
+            connect.side_effect = app_server.Offline("listener stopped")
+            self.assertEqual(_deliver(*args)[0], "failed")
+            with mock.patch.dict(os.environ, {"CODEX_ASYNC_TRANSPORT": "native"}):
+                self.assertEqual(_deliver(*args)[0], "failed")
+                self.assertFalse(connect.call_args.kwargs["autostart"])
+            queue.assert_not_called()
+            with mock.patch.dict(os.environ, {"CODEX_ASYNC_TRANSPORT": "queue"}):
+                self.assertEqual(_deliver(*args)[0], "queued_only")
             self.assertEqual(queue.call_count, 1)
+
+    @mock.patch("codex_async.app_server.time.sleep")
+    @mock.patch("codex_async.app_server._start_local")
+    @mock.patch("codex_async.app_server._proxy")
+    def test_restart_only_before_submission(self, proxy, start, sleep) -> None:
+        proxy.side_effect = [app_server.Offline(), mock.MagicMock()]
+        with self.assertRaises(BrokenPipeError):
+            with app_server.connect("codex", None, autostart=True):
+                raise BrokenPipeError("connection lost inside turn")
+        start.assert_called_once_with("codex", None)
+        self.assertEqual(proxy.call_count, 2)

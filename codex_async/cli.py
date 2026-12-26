@@ -32,7 +32,9 @@ from .proc import (
     send_control_request,
     terminate_process_tree,
 )
-from .steps import advance, batch_steps, checklist, read_plan, render_plan, update_with_report
+from .steps import (
+    advance, batch_steps, checklist, inspect_plan, read_plan, render_plan, update_with_report, wait_for_change,
+)
 from .store import TERMINAL_TASK_STATUSES, TaskStore
 from .subagent import (
     create_and_launch_cmd_task,
@@ -46,21 +48,6 @@ _YIELD = (
     "End the turn quietly while waiting. Only interrupt for required user input. "
     "Handle codex-async result receipts internally, without acknowledging them."
 )
-
-
-def _reconcile_task(store: TaskStore, task: dict[str, Any]) -> dict[str, Any]:
-    """Detect crashed/orphaned supervisors so `list` and `status` never report dead tasks as running."""
-    if task["status"] not in ("starting", "running"):
-        return task
-    age = time.time() - float(task["created_at"])
-    sup_pid = task.get("supervisor_pid")
-    child_pid = task.get("child_pid")
-    if age > (1.0 if sup_pid else 30.0) and not is_pid_alive(sup_pid):
-        if not child_pid or not is_pid_alive(child_pid):
-            store.record_task_finish(task["task_id"], exit_code=None, orphaned=True,
-                                     error_message="supervisor process exited unexpectedly")
-            return store.get_task(task["task_id"]) or task
-    return task
 
 
 def _resolve_thread_id(explicit: Optional[str]) -> Optional[str]:
@@ -85,6 +72,7 @@ def _attach_plan(store: TaskStore, payload: dict[str, Any], lines: list[str]) ->
     if plan:
         payload["plan"] = plan
         lines.append(render_plan(plan, limit=6))
+        lines.append(f"report_path: {plan['report_path']}")
 
 
 def _cmd_run(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
@@ -174,9 +162,8 @@ def _submit(
         start_now=False,
     )
     task_id = task["task_id"]
-    if kind == "pipeline":
-        plan = read_plan(store, job_id=task_id)
-        progress.refresh_report(store, plan["plan_id"])
+    if not is_daemon:
+        progress.refresh_job(store, task_id)
     ready = threading.Event()
     finished = threading.Event()
     deadline = time.monotonic() + wait_ms / 1000
@@ -257,7 +244,6 @@ def _submit(
     _attach_plan(store, payload, lines)
     if kind == "pipeline":
         payload["kind"] = kind
-        lines.append(f"report_path: {payload['plan']['report_path']}")
     if cur["notify_timeout_sec"]:
         lines.append(f"notify_timeout_sec: {cur['notify_timeout_sec']}")
     if is_daemon:
@@ -469,7 +455,7 @@ def _cmd_list(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> in
         limit=args.limit,
         include_finished=not args.running,
     )
-    tasks = [_reconcile_task(store, t) for t in tasks]
+    tasks = [store.reconcile_task(t) for t in tasks]
     if args.json:
         print(json.dumps(tasks, ensure_ascii=False, indent=2))
         return 0
@@ -495,7 +481,7 @@ def _cmd_recover(args: argparse.Namespace, store: TaskStore, state_dir: Path) ->
         raise ValueError("Recovery requires CODEX_THREAD_ID or --thread.")
     orphaned = []
     for task in store.list_tasks(thread_id=thread_id, include_finished=False, limit=-1):
-        if _reconcile_task(store, task)["status"] == "orphaned":
+        if store.reconcile_task(task)["status"] == "orphaned":
             orphaned.append(task["task_id"])
     counts = store.recover_events(thread_id, is_pid_alive)
     pending = counts.get("pending", 0)
@@ -540,27 +526,47 @@ def _cmd_update_steps(args: argparse.Namespace, store: TaskStore, state_dir: Pat
     return 0
 
 
+def _watch_plan(store: TaskStore, plan: dict) -> int:
+    try:
+        while True:
+            prefix = "\x1b[2J\x1b[H" if sys.stdout.isatty() else ""
+            _emit(plan, False, prefix + render_plan(plan))
+            sys.stdout.flush()
+            if plan["state"] in ("fully_idle", "blocked") or plan["superseded"]:
+                return 0
+            plan = wait_for_change(store, plan)
+    except KeyboardInterrupt:
+        return 130
+
+
 def _cmd_steps(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
     # A progress snapshot must leave the scheduled completion message intact.
-    if not args.id or args.id.startswith("p_"):
-        plan = read_plan(store, thread_id=_resolve_thread_id(args.thread),
-                         plan_id=args.id, history=args.history)
+    if args.watch and (args.json or args.history):
+        raise ValueError("Use --watch with the human-readable checklist.")
+    batch = store.get_batch(args.id) if args.id else None
+    task = store.get_task(args.id) if args.id and not batch else None
+    if not args.id or args.id.startswith("p_") or (task and task["kind"] == "pipeline"):
+        plan = inspect_plan(
+            store,
+            thread_id=_resolve_thread_id(args.thread) if not task else None,
+            plan_id=args.id if not task else None,
+            job_id=args.id if task else None,
+            history=args.history,
+        )
         if not plan:
             print("No matching conversation plan.", file=sys.stderr)
             return 1
+        if args.watch:
+            return _watch_plan(store, plan)
         _emit(plan, args.json, render_plan(plan))
         return 0
-    batch = store.get_batch(args.id)
-    tasks = store.list_batch_tasks(args.id) if batch else [store.get_task(args.id)]
-    if not batch and not tasks[0]:
+    if args.watch:
+        raise ValueError("Use --watch with a conversation plan or pipeline.")
+    if not batch and not task:
         print(f"Unknown task or batch {args.id}", file=sys.stderr)
         return 1
-    if not batch and tasks[0]["kind"] == "pipeline":
-        _reconcile_task(store, tasks[0])
-        plan = read_plan(store, job_id=args.id, history=args.history)
-        _emit(plan, args.json, render_plan(plan))
-        return 0
-    steps = batch_steps([_reconcile_task(store, t) for t in tasks])
+    tasks = store.list_batch_tasks(args.id) if batch else [task]
+    steps = batch_steps([store.reconcile_task(t) for t in tasks])
     payload = {
         "id": args.id,
         "completed": sum(s["status"] == "done" for s in steps),
@@ -576,7 +582,7 @@ def _cmd_status(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> 
     if not task:
         print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
         return 1
-    task = _reconcile_task(store, task)
+    task = store.reconcile_task(task)
     if not args.no_consume:
         task = store.mark_manual_consumed(args.task_id) or task
 
@@ -615,7 +621,7 @@ def _cmd_logs(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> in
     if not task:
         print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
         return 1
-    task = _reconcile_task(store, task)
+    task = store.reconcile_task(task)
     if not args.no_consume:
         store.mark_manual_consumed(args.task_id)
 
@@ -642,7 +648,7 @@ def _cmd_send_input(args: argparse.Namespace, store: TaskStore, state_dir: Path)
     if not task:
         print(f"Error: unknown task_id `{args.task_id}`", file=sys.stderr)
         return 1
-    task = _reconcile_task(store, task)
+    task = store.reconcile_task(task)
     if task["status"] not in ("starting", "running"):
         print(f"Error: task `{args.task_id}` is not running (status={task['status']}).", file=sys.stderr)
         return 1
@@ -742,8 +748,9 @@ def _cmd_kill_batch(args: argparse.Namespace, store: TaskStore, state_dir: Path)
 def _cmd_install_skill(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> int:
     codex_home = get_codex_home(args.codex_home)
     dst = integration.install_skill(codex_home, guidance=not args.no_guidance)
+    card = integration.configure_card(codex_home, enabled=not args.no_card, state_dir=state_dir)
     path = None if args.no_guidance else str(integration.instructions_path(codex_home))
-    payload = {"ok": True, "installed_to": str(dst), "guidance_path": path}
+    payload = {"ok": True, "installed_to": str(dst), "guidance_path": path, "progress_card": card}
     _emit(payload, args.json, f"Installed skill at {dst}\nDefault handoff guidance: {path or 'disabled'}")
     return 0
 
@@ -793,6 +800,7 @@ def _cmd_doctor(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> 
         "daemon_details": daemon["details"],
         "daemon_error": daemon["error"],
         "skill_installed": skill_path.is_file(),
+        "progress_card": integration.card_registered(codex_home),
         "skill_path": str(skill_path),
         "handoff_guidance": integration.guidance_installed(codex_home),
         "guidance_path": str(integration.instructions_path(codex_home)),
@@ -813,13 +821,13 @@ def _cmd_doctor(args: argparse.Namespace, store: TaskStore, state_dir: Path) -> 
     if daemon["error"] and not daemon["daemon_running"]:
         lines.append(
             f"  hint: local `codex app-server daemon` is not reachable ({daemon['error']}). "
-            "If using Codex CLI, run `codex app-server daemon start` for `--resume` wakeups; "
-            "if using Codex Desktop, ensure the session is open on this host."
+            "Auto mode tries to start a local listener when a task exits."
         )
     lines.extend(
         [
             f"- CODEX_THREAD_ID: {info['codex_thread_id_env'] or '(unset outside a Codex turn)'}",
             f"- skill_installed: {info['skill_installed']} ({info['skill_path']})",
+            f"- progress_card:   {info['progress_card']}",
             f"- handoff_guidance: {info['handoff_guidance']} ({info['guidance_path']})",
             f"- cli_on_path:     {info['cli_on_path'] or 'NOT ON PATH'}",
             f"- recent_wakeups:  {len(recent_wakeups)}",
@@ -938,6 +946,7 @@ def build_parser() -> argparse.ArgumentParser:
     progress = sub.add_parser("steps", help="Read conversation, task or batch progress without consuming wakeups")
     progress.add_argument("id", nargs="?", help="Plan, task or batch ID (default: this thread's plan)")
     progress.add_argument("--thread", help="Owner thread (default: CODEX_THREAD_ID)")
+    progress.add_argument("--watch", action="store_true", help="Keep one plan on screen until it finishes")
     progress.add_argument("--history", action="store_true", help="Include plan revisions and task attempts")
     progress.add_argument("--json", action="store_true")
 
@@ -991,6 +1000,7 @@ def build_parser() -> argparse.ArgumentParser:
     pis = sub.add_parser("install-skill", help="Install the bundled Codex Skill into $CODEX_HOME/skills/codex-async")
     pis.add_argument("--json", action="store_true")
     pis.add_argument("--no-guidance", action="store_true", help="Install only the skill and remove managed handoff guidance")
+    pis.add_argument("--no-card", action="store_true", help="Skip the local MCP progress card")
     remove = sub.add_parser("uninstall-skill", help="Remove the installed skill and managed handoff guidance")
     remove.add_argument("--json", action="store_true")
 

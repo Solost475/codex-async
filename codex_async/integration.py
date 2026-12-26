@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
+import warnings
 from pathlib import Path
+
+from .paths import build_codex_argv, resolve_codex_bin
 
 SKILL = Path(__file__).parent / "skill_template" / "SKILL.md"
 START = b"<!-- codex-async:handoff -->"
@@ -29,10 +35,18 @@ PREVIOUS_REPORTING = (
     "prefixed with ✅. Give one summary after all requested results are verified."
 )
 PREVIOUS_GUIDANCE = LEGACY_GUIDANCE.replace(END, PREVIOUS_REPORTING.encode() + b"\n" + END)
-REPORTING = (
+REPORTING_06 = (
     "Treat codex-async result NUMBER as an internal receipt. Run it once in the original thread. "
     "Use the codex-async skill for multi-stage work. Advance automatically after verification, "
     "update the local ✅ checklist silently, and notify the user only when their input is needed. "
+    "Answer direct questions. Give one summary when the full objective is complete."
+)
+GUIDANCE_06 = LEGACY_GUIDANCE.replace(END, REPORTING_06.encode() + b"\n" + END)
+REPORTING = (
+    "Treat codex-async result NUMBER as an internal receipt. Run it once in the original thread. "
+    "Use the codex-async skill for long or multi-stage work. Show the live ✅ checklist once with "
+    "codex_async.show_progress when available. Advance automatically after verification. "
+    "Keep the same checklist, skip progress messages and interrupt only for required user input. "
     "Answer direct questions. Give one summary when the full objective is complete."
 )
 GUIDANCE = LEGACY_GUIDANCE.replace(END, REPORTING.encode() + b"\n" + END)
@@ -69,7 +83,7 @@ def _set_guidance(path: Path, enabled: bool) -> None:
     data = path.read_bytes() if exists else b""
     block = _block(data)
     newline = b"\r\n" if b"\r\n" in data else b"\n"
-    prior = (g.replace(b"\n", newline) for g in (PREVIOUS_GUIDANCE, LEGACY_GUIDANCE))
+    prior = (g.replace(b"\n", newline) for g in (GUIDANCE_06, PREVIOUS_GUIDANCE, LEGACY_GUIDANCE))
     legacy = next((g for g in prior if g in data), None)
     separator = newline * 2
     if enabled:
@@ -114,6 +128,58 @@ def _remove_guidance(home: Path) -> None:
         _set_guidance(home / filename, False)
 
 
+def card_registered(home: Path) -> bool:
+    config = home / "config.toml"
+    return config.exists() and b"[mcp_servers.codex_async]" in config.read_bytes()
+
+
+def configure_card(
+    home: Path, *, enabled: bool, script: Path | None = None, python: str = sys.executable,
+    state_dir: Path | None = None,
+) -> bool:
+    """Use Codex's config writer and only replace or remove our own registration."""
+    marker = home / "codex-async" / "progress-server.json"
+    if not enabled and not marker.exists():
+        return False
+    cli = resolve_codex_bin(codex_home=str(home))
+    if not cli:
+        warnings.warn("Codex CLI unavailable. Reinstall once Codex is available to register the card.")
+        return False
+
+    def mcp(*args: str) -> str:
+        completed = subprocess.run(
+            build_codex_argv(cli, "mcp", *args), cwd=home, env=dict(os.environ, CODEX_HOME=str(home)),
+            capture_output=True, stdin=subprocess.DEVNULL, timeout=10, check=True, encoding="utf-8",
+        )
+        return completed.stdout
+
+    try:
+        config = home / "config.toml"
+        current = None
+        if config.is_file() and b"codex_async" in config.read_bytes():
+            current = json.loads(mcp("get", "codex_async", "--json"))
+        if current and (not marker.exists() or current != json.loads(marker.read_text(encoding="utf-8"))):
+            warnings.warn("Preserving an existing or edited codex_async MCP registration.")
+            return False
+        if not enabled:
+            if current:
+                mcp("remove", "codex_async")
+            marker.unlink(missing_ok=True)
+            return False
+        entry = script or Path(__file__).with_name("card.py")
+        args = ["-I", str(entry.resolve()), str(state_dir or home / "codex-async")]
+        if current and current["transport"]["command"] == python and current["transport"]["args"] == args:
+            return True
+        mcp("add", "codex_async", "--", python, *args)
+        registration = json.loads(mcp("get", "codex_async", "--json"))
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps(registration), encoding="utf-8")
+        return True
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        warnings.warn(f"Could not configure the local progress card ({type(exc).__name__}).")
+        return False
+
+
 def install_skill(home: Path, *, guidance: bool = True) -> Path:
     dest = home / "skills" / "codex-async" / "SKILL.md"
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -126,6 +192,7 @@ def install_skill(home: Path, *, guidance: bool = True) -> Path:
 
 
 def uninstall_skill(home: Path) -> None:
+    configure_card(home, enabled=False)
     _remove_guidance(home)
     dest = home / "skills" / "codex-async" / "SKILL.md"
     if dest.is_file() and not dest.is_symlink() and dest.read_bytes() == SKILL.read_bytes():

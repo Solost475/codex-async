@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Task progress</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --text: #202329;
+    --sub: #636970;
+    --rule: #e6e8eb;
+    --good: #168248;
+    --blue: #2062c7;
+    --red: #bd342e;
+    --amber: #966005;
+    font: 14px/1.5 Inter, system-ui, sans-serif;
+    color: var(--text);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --text: #eceef2;
+      --sub: #adb2bb;
+      --rule: #3c4149;
+      --good: #62cb8c;
+      --blue: #85b6ff;
+      --red: #ff8b86;
+      --amber: #eeb95b;
+    }
+  }
+  body { margin: 0; }
+  main { padding: 15px 18px; --tone: var(--blue); }
+  header, li { display: flex; align-items: baseline; gap: 10px; }
+  header { flex-wrap: wrap; font-weight: 600; }
+  #status { color: var(--tone); }
+  #clock, #count { font-variant-numeric: tabular-nums; }
+  #clock { font-size: 13px; color: var(--sub); font-weight: 400; }
+  #count { margin-inline-start: auto; }
+  #track { height: 4px; margin: 10px 0 13px; border-radius: 3px; background: var(--rule); }
+  #fill { background: var(--good); height: 100%; border-radius: inherit; width: 0; }
+  ol { display: grid; gap: 7px; padding: 0; margin: 0; }
+  li { color: var(--sub); }
+  li span { width: 18px; text-align: center; flex: none; }
+  li div { overflow-wrap: anywhere; white-space: pre-line; }
+  li.current { color: var(--text); font-weight: 550; }
+  li.error { color: var(--red); }
+  #note { color: var(--amber); margin-top: 10px; font-size: 13px; }
+  #note:empty { display: none; }
+  button { margin-top: 8px; border-radius: 8px; padding: 5px 12px; background: none;
+           color: inherit; border: 1px solid var(--rule); cursor: pointer; font: inherit; }
+</style>
+<main>
+  <header><span id="status" role="status">…</span><span id="clock"></span><span id="count"></span></header>
+  <div id="track"><div id="fill"></div></div>
+  <ol></ol>
+  <div id="note" role="status"></div>
+  <button hidden type="button">Refresh</button>
+</main>
+<script>
+  const el = selector => document.querySelector(selector);
+  const main = el("main");
+  const button = el("button");
+  const waiting = new Map();
+  let sequence = 0;
+  let view, timer, busy = false;
+  let zh = navigator.language.startsWith("zh");
+  const label = (cn, en) => zh ? cn : en;
+
+  function send(method, params, id) {
+    const message = {jsonrpc: "2.0", method, params};
+    if (id !== undefined) message.id = id;
+    window.parent.postMessage(message, "*");
+  }
+  function request(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = ++sequence;
+      const timeout = setTimeout(() => {
+        waiting.delete(id);
+        reject(new Error("Disconnected"));
+      }, method === "ui/initialize" ? 8000 : 36000);
+      waiting.set(id, reply => {
+        clearTimeout(timeout);
+        waiting.delete(id);
+        if (reply.error || reply.result?.isError) reject(new Error("Unavailable"));
+        else resolve(reply.result);
+      });
+      send(method, params, id);
+    });
+  }
+  function clock() {
+    const live = view.started_at && view.health === "running";
+    if (!live) {
+      el("#clock").textContent = new Date(view.updated_at * 1000).toLocaleTimeString();
+      return;
+    }
+    const s = Math.max(0, Math.floor(Date.now() / 1000 - view.started_at));
+    const parts = [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60];
+    el("#clock").textContent = parts.map(v => String(v).padStart(2, "0")).join(":");
+  }
+  function render(data) {
+    view = data;
+    zh = data.steps.some(step => /[\u3400-\u9fff]/.test(step.title)) || navigator.language.startsWith("zh");
+    document.documentElement.lang = zh ? "zh-CN" : "en";
+    const states = {
+      in_progress: [label("处理中", "In progress"), "🔄", "blue"],
+      starting: [label("启动中", "Starting"), "🔄", "blue"],
+      running: [label("运行中", "Running"), "🔄", "blue"],
+      waiting_for_login: [label("等待登录", "Sign-in needed"), "⏸️", "amber"],
+      waiting_for_user: [label("等待你操作", "Action needed"), "⏸️", "amber"],
+      ready_for_review: [label("等待验收", "Ready for review"), "🔍", "blue"],
+      supervisor_lost: [label("监督进程失联", "Supervisor disconnected"), "⚠️", "amber"],
+      orphaned: [label("意外停止", "Stopped unexpectedly"), "⚠️", "red"],
+      failed: [label("执行失败", "Failed"), "❌", "red"],
+      killed: [label("已取消", "Cancelled"), "⏹️", "sub"],
+      fully_idle: [label("全部完成", "Complete"), "✅", "good"]
+    };
+    const [title, icon, tone] = states[data.health] || [data.health, "⚠️", "amber"];
+    main.style.setProperty("--tone", "var(--" + tone + ")");
+    el("#status").textContent = title + (data.active > 1 ? " × " + data.active : "");
+    el("#count").textContent = data.completed + " / " + data.total;
+    el("#fill").style.width = 100 * data.completed / data.total + "%";
+    const icons = {done: "✅", pending: "⏳", cancelled: "⏹️", failed: icon, waiting_for_user: "⏸️"};
+    el("ol").replaceChildren(...data.steps.map(step => {
+      const item = document.createElement("li");
+      const marker = document.createElement("span");
+      const text = document.createElement("div");
+      marker.textContent = icons[step.status] || icon;
+      text.textContent = step.title + (step.ask ? "\n" + step.ask : "");
+      if (!["done", "pending"].includes(step.status)) item.className = tone === "red" ? "error" : "current";
+      item.append(marker, text);
+      return item;
+    }));
+    const notes = [];
+    if (data.failed_attempts && data.health !== "killed") {
+      notes.push(label("失败或取消 " + data.failed_attempts + " 次", "Unsuccessful attempts " + data.failed_attempts));
+      if (data.last_error_exit != null) notes.push(label("退出码 ", "Exit code ") + data.last_error_exit);
+    }
+    if (data.delivery_issue) {
+      notes.push(data.delivery_issue === "failed" ? label("唤醒失败，可用 codex-async recover 恢复", "Wakeup failed. Run codex-async recover")
+        : label("唤醒待确认", "Wakeup unconfirmed"));
+    }
+    if (data.superseded) notes.push(label("历史计划", "Earlier plan"));
+    el("#note").textContent = notes.join(" · ");
+    button.hidden = true;
+    clearInterval(timer);
+    clock();
+    if (data.health === "running") timer = setInterval(clock, 1000);
+  }
+
+  function disconnected() {
+    clearInterval(timer);
+    main.style.setProperty("--tone", "var(--amber)");
+    el("#status").textContent = label("连接中断，状态待确认", "Disconnected · last known state");
+    document.querySelectorAll("li.current span").forEach(marker => { marker.textContent = "⚠️"; });
+    el("#clock").textContent = "";
+    button.textContent = label("重新连接", "Reconnect");
+    button.hidden = !view;
+  }
+  async function follow() {
+    if (busy || !view || document.hidden) return;
+    busy = true;
+    try {
+      // Fetch once on remount, then wait on the local file event. Never post to chat.
+      let version = "";
+      while (!document.hidden) {
+        const result = await request("tools/call", {
+          name: "await_progress", arguments: {plan_id: view.plan_id, version}
+        });
+        const next = result.structuredContent;
+        if (next.plan_id !== view.plan_id) throw new Error("Wrong plan");
+        if (version !== next.version) render(next);
+        version = next.version;
+        if ((next.health === "fully_idle" && !next.delivery_pending) || (next.superseded && !next.active)) break;
+      }
+    } catch {
+      disconnected();
+    } finally {
+      busy = false;
+    }
+  }
+  window.addEventListener("message", event => {
+    if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+    const msg = event.data;
+    if (waiting.has(msg.id)) waiting.get(msg.id)(msg);
+    if (msg.method === "ui/notifications/tool-result" && !view) {
+      const data = msg.params?.structuredContent;
+      if (!data?.plan_id) return disconnected();
+      render(data);
+      follow();
+    }
+  });
+  button.addEventListener("click", follow);
+  document.addEventListener("visibilitychange", follow);
+  request("ui/initialize", {
+    appInfo: {name: "codex-async", version: "0.7.0"}, appCapabilities: {}, protocolVersion: "2026-01-26"
+  }).then(() => {
+    send("ui/notifications/initialized", {});
+    new ResizeObserver(() => send("ui/notifications/size-changed", {
+      height: document.documentElement.offsetHeight
+    })).observe(main);
+  }).catch(disconnected);
+</script>
+</html>

@@ -153,9 +153,42 @@ def _mac_changes(path: Path) -> Iterator[Callable[[float], bool]]:
                 os.close(fd)
 
 
+@contextmanager
+def _windows_changes(path: Path) -> Iterator[Callable[[float], bool]]:
+    # Reports are published by atomic rename. Re-arm before checking the selected file.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.FindFirstChangeNotificationW.restype = ctypes.c_void_p
+    handle = kernel.FindFirstChangeNotificationW(str(path.parent), False, 1)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    handle = ctypes.c_void_p(handle)
+
+    def changed(timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(1, int((deadline - time.monotonic()) * 1000))
+            status = kernel.WaitForSingleObject(handle, min(remaining, 500))
+            if status == 258:  # Let the terminal handle Ctrl+C during a long wait.
+                continue
+            if status != 0 or not kernel.FindNextChangeNotification(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return True
+        return False
+
+    try:
+        yield changed
+    finally:
+        kernel.FindCloseChangeNotification(handle)
+
+
+def file_changes(path: Path):
+    if sys.platform == "win32":
+        return _windows_changes(path)
+    return _linux_changes(path) if sys.platform.startswith("linux") else _mac_changes(path)
+
+
 def wait_for_file(path: Path, timeout: int) -> bool:
-    observe = _linux_changes if sys.platform.startswith("linux") else _mac_changes
-    with observe(path) as changed:
+    with file_changes(path) as changed:
         original = _stamp(path)
         _armed()
         deadline = time.monotonic() + timeout

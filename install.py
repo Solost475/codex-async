@@ -11,7 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from codex_async.integration import install_skill, instructions_path, uninstall_skill
+from codex_async.integration import configure_card, install_skill, instructions_path, uninstall_skill
+from codex_async.paths import get_state_dir
 
 REPO_ROOT = Path(__file__).resolve().parent
 PKG_SRC = REPO_ROOT / "codex_async"
@@ -32,7 +33,9 @@ def _default_bin_dir() -> Path:
     return (Path.home() / ".local" / "bin").resolve()
 
 
-def _install_local(codex_home: Path, bin_dir: Path, python_exe: str, *, guidance: bool = True) -> int:
+def _install_local(
+    codex_home: Path, bin_dir: Path, python_exe: str, *, guidance: bool = True, card: bool = True,
+) -> int:
     app_root = codex_home / "codex-async" / "app"
     pkg_dst = app_root / "codex_async"
     if pkg_dst.exists():
@@ -68,6 +71,10 @@ def _install_local(codex_home: Path, bin_dir: Path, python_exe: str, *, guidance
         launcher_desc = str(sh_path)
 
     skill_dst = install_skill(codex_home, guidance=guidance)
+    configure_card(
+        codex_home, enabled=card, script=pkg_dst / "card.py", python=python_exe,
+        state_dir=get_state_dir(codex_home=str(codex_home)),
+    )
 
     print(f"[codex-async] Installed package -> {pkg_dst}")
     print(f"[codex-async] Installed CLI     -> {launcher_desc}")
@@ -128,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--python", default=sys.executable, help="Python 3.10+ interpreter to bind into launcher")
     parser.add_argument("--uninstall", action="store_true", help="Uninstall codex-async")
     parser.add_argument("--no-guidance", action="store_true", help="Install the CLI and skill without the user-level handoff preference")
+    parser.add_argument("--no-card", action="store_true", help="Skip the local MCP progress card")
     parser.add_argument("--purge", action="store_true", help="With --uninstall, also delete task history & logs")
     parser.add_argument("--wsl", action="store_true", help="On Windows, also run installer inside default WSL distro")
     parser.add_argument("--wsl-distro", default=None, help="Specific WSL distro name for --wsl")
@@ -143,7 +151,8 @@ def main(argv: list[str] | None = None) -> int:
     rc = (
         _uninstall_local(codex_home, bin_dir, purge=args.purge)
         if args.uninstall
-        else _install_local(codex_home, bin_dir, python_exe=args.python, guidance=not args.no_guidance)
+        else _install_local(codex_home, bin_dir, python_exe=args.python,
+                            guidance=not args.no_guidance, card=not args.no_card)
     )
 
     if args.wsl and _is_windows():
@@ -160,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
             inner.append("--purge")
         if args.no_guidance:
             inner.append("--no-guidance")
+        if args.no_card:
+            inner.append("--no-card")
         inner_shell = " ".join(shlex.quote(part) for part in inner)
         wsl_cmd.extend(["-e", "bash", "-lc", inner_shell])
         print(f"\n[codex-async] Syncing into WSL: {inner_shell}", flush=True)

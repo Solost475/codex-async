@@ -8,6 +8,7 @@
 
 - 构建、测试或训练期间，Codex 可以结束当前回合，**省去轮询进度消耗的 token**。
 - **自动推进，最后汇总**。每个阶段验收后在同一份进度清单中打 ✅，直接执行下一步。只有需要你介入时才会提前提醒。
+- **一张清单跟到结束**。支持内嵌卡片的 Codex Desktop 会原位显示运行时长、等待验收、失败退出码和需要你操作的步骤。
 - 多个命令或子 Agent 可以并行运行，**全部结束后只唤醒一次**。
 - 需要你登录、保存文件或更改设置时，Codex 可以等到指定状态出现后自动继续，省去手动回复“好了”。
 
@@ -17,15 +18,15 @@
 
 ```text
 请帮我安装 https://github.com/Solost475/codex-async
-克隆仓库，用 install.py 安装命令行工具、Codex 技能和用户级自动交接偏好。
-运行 codex-async doctor，检查技能、handoff_guidance 和唤醒服务是否就绪。
+克隆仓库，用 install.py 安装命令行工具、Codex 技能、本地进度卡片和自动交接偏好。
+运行 codex-async doctor，检查技能、progress_card、handoff_guidance 和唤醒服务。
 ```
 
-需要 Git、Python 3.10+ 和已登录的 Codex CLI。自动唤醒需要 CLI 支持 `codex app-server proxy` 或 `codex queue --resume`。也可以按平台[手动安装](#手动安装)。
+需要 Git、Python 3.10+ 和已登录的 Codex CLI。静默唤醒需要 CLI 支持 `codex app-server proxy` 和 `turn/start.toolOutput`。也可以按平台[手动安装](#手动安装)。
 
 **安装一次，跨项目使用。** 默认安装会在当前用户的 `$CODEX_HOME/AGENTS.md` 追加一段可移除的交接偏好。如果有生效的 `AGENTS.override.md`，则写入该文件。在新对话里，Codex 会收到提示，在请你回复“好了”之前先尝试自动检测。是否能启动监听取决于任务、权限和客户端能力。[Codex 用户级指令](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
 
-只想安装工具和技能时，给 `install.py` 或 `codex-async install-skill` 加上 `--no-guidance`。老用户可用新版重新安装后开启新对话。运行 `codex-async doctor`，检查 `skill_installed` 和 `handoff_guidance` 是否均为 `True`。
+安装程序通过 `codex mcp add` 注册本地 `codex_async` 进度卡片。升级后开启新对话，运行 `codex-async doctor` 查看 `progress_card` 是否已注册。`install.py` 和 `codex-async install-skill` 都支持 `--no-card` 跳过卡片、`--no-guidance` 跳过用户级偏好。
 
 ## 快速上手
 
@@ -52,7 +53,9 @@ Codex 通常会为命令设置 `CODEX_THREAD_ID`。从外部终端启动时，�
 
 > 依次准备数据、训练、评测并生成报告。每一步先验证产物，自动进入下一步。只在需要我决定时提醒，最后给我一份总结。
 
-进度会在本地持续更新。用 `codex-async steps` 查看当前清单，或打开 `codex-async steps --json` 中的 `report_path`。每次更新都会替换同一份 Markdown 文件。默认只在最后向对话发送总结。
+Codex 在创建计划时调用一次 `show_progress`。支持 [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) 的客户端会在原对话中显示一张清单。后台进程更新同一张卡片，计时器在本地运行。每次验收后，当前步骤打上 ✅，下一步自动开始。通常只在需要你操作时提问，最后汇总一次。
+
+清单显示 🔄 运行中、🔍 等待验收、⏸️ 等待操作、❌ 执行失败和 ⚠️ 失联。失败时可以看到退出码。监督进程失联且子进程仍在运行时，先核对原任务，再决定是否重试。连接中断时，卡片会标明状态待确认，并提供重新连接按钮。
 
 ```text
 2/4 steps
@@ -61,6 +64,8 @@ Codex 通常会为命令设置 `CODEX_THREAD_ID`。从外部终端启动时，�
 - 🔄 评测
 - ⏳ 生成报告
 ```
+
+文字终端里用 `codex-async steps` 查看一次，或用 `codex-async steps --watch` 在原地刷新。按 Ctrl+C 退出查看。外部终端可指定 `--thread THREAD_ID`。在 `steps --json` 中，`current_report_path` 始终指向本对话的最新计划，`report_path` 指向特定计划的 Markdown 清单。
 
 对于已确定的命令，使用 `pipeline`。下面的 Bash 示例在本仓库根目录运行，按顺序执行两组测试，最后只唤醒原对话一次。
 
@@ -223,7 +228,9 @@ codex-async kill-batch BATCH_ID
 
 [原生客户端](codex_async/app_server.py) 通过 `codex app-server proxy` 调用 `turn/start.toolOutput`，将简短回执作为工具输出送回对话。空闲对话会被唤醒，正在执行的回合会收到排队的结果。[Codex App Server 文档](https://learn.chatgpt.com/docs/app-server)
 
-`CODEX_ASYNC_TRANSPORT` 默认为 `auto`。原生服务不可用或明确拒绝请求时，会回退到 `codex queue --resume`。也可以设为 `native` 或 `queue` 来指定投递方式。文字队列可能显示一行 `codex-async result NUMBER`。Codex 会在原对话中读取对应结果，你无需回复。只有显式使用 `--details` 才会在回执查询中显示日志片段和文件路径。
+`CODEX_ASYNC_TRANSPORT` 默认使用 `auto`。本地监听器离线时，程序尝试启动本机 App Server 并重新连接。设为 `native` 可以只连接已有服务。两种模式都只投递工具结果。投递明确失败时，结果保留在本机，使用 `codex-async recover` 补投。只有显式选择 `queue` 才会调用文字队列并在聊天里显示 `codex-async result NUMBER`。已验收步骤的迟到回执会在发送前被过滤。
+
+[进度卡片](codex_async/progress.html) 通过本机标准输入输出服务读取步骤、状态、时长和退出码。显示期间，卡片使用应用专用工具等待文件变更，定期续订时核对进程状态。更新画面无需调用模型。已发送的普通聊天文字是静态记录，实时刷新从新建的卡片生效。
 
 ### 对话计划
 
@@ -277,6 +284,7 @@ codex-async steps --history --json
 | --- | --- |
 | 找不到 `codex-async` | 把 `~/.local/bin` 加入 `PATH` 后运行 `codex-async doctor`。Windows 启动脚本位于 `%USERPROFILE%\.local\bin\codex-async.cmd`。 |
 | 任务完成了，对话还没继续 | 让 Codex 在目标对话里运行 `codex-async doctor`，检查线程 ID、技能和本机服务。单独使用 CLI 时，可用 `codex app-server daemon start` 启动服务。 |
+| 看不到进度卡片 | 在新对话中让 Codex 用 `show_progress` 显示已有计划。若工具缺失，检查 `progress_card` 和客户端的 MCP Apps 支持。 |
 | 会话或监督进程意外中断 | 在原对话里先运行 `codex-async steps --history`，再运行 `codex-async recover`。恢复操作只补投待发送或明确失败的事件，避免重跑原命令。 |
 | 回执显示 `queued_only` | 消息已入队，但 CLI 唤醒对话时有警告。重新打开目标对话。 |
 | 回执显示 `uncertain` | 发送端丢失了确认信息。先检查原对话是否已收到结果。恢复操作会跳过这类事件，避免重复投递。 |
@@ -295,7 +303,7 @@ python3 -m unittest discover -s tests -v
 
 使用 `install.py` 安装后，在仓库根目录运行对应命令即可卸载。默认保留日志和历史记录，加上 `--purge` 会一并删除本地状态。
 
-卸载会移除本项目添加且未经修改的偏好段落，保留用户原有指令。通过 uv 或 pip 安装时，在卸载软件包前先运行 `codex-async uninstall-skill`。
+卸载会移除本项目添加且未经修改的卡片注册和偏好段落，保留用户原有指令。通过 uv 或 pip 安装时，在卸载软件包前先运行 `codex-async uninstall-skill`。
 
 | 平台 | 命令 |
 | --- | --- |

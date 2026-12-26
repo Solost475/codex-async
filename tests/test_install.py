@@ -81,6 +81,27 @@ class InstallationTests(unittest.TestCase):
         self.assertFalse(self.instructions.exists())
         self.assertFalse(self.skill.exists())
 
+    def test_installed_card_serves_the_inline_resource_in_isolated_mode(self) -> None:
+        self.install()
+        script = self.home / "codex-async" / "app" / "codex_async" / "card.py"
+        def call(method: str, params: dict) -> dict:
+            query = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            proc = subprocess.run(
+                [sys.executable, "-I", str(script), str(self.home / "codex-async")],
+                input=(json.dumps(query) + "\n").encode(), cwd=self.project,
+                capture_output=True, check=True, timeout=10,
+            )
+            return json.loads(proc.stdout)["result"]
+
+        show, wait = call("tools/list", {})["tools"]
+        self.assertEqual(wait["_meta"]["ui"]["visibility"], ["app"])
+        uri = show["_meta"]["ui"]["resourceUri"]
+        resource = call("resources/read", {"uri": uri})["contents"][0]
+        self.assertEqual(resource["mimeType"], "text/html;profile=mcp-app")
+        self.assertIn("ui/notifications/tool-result", resource["text"])
+        self.assertIn("await_progress", resource["text"])
+        self.assertNotIn("ui/message", resource["text"])
+
     def test_reinstall_and_remove_preserve_existing_instructions(self) -> None:
         for original in (b"", b"Existing rules", b"# Preferences\r\n\r\nDo this.\r\n"):
             with self.subTest(original=original):
@@ -141,3 +162,13 @@ class InstallationTests(unittest.TestCase):
         self.assertIn("Advance automatically", updated)
         self.assertNotIn("report only newly verified milestones", updated)
         self.assertIn("codex-async pipeline", self.skill.read_text(encoding="utf-8"))
+
+    def test_upgrade_adds_one_card_instruction_and_preserves_custom_server(self) -> None:
+        self.instructions.write_bytes(integration.GUIDANCE_06)
+        custom = b'[mcp_servers.codex_async]\ncommand = "custom"\n'
+        config = self.home / "config.toml"
+        config.write_bytes(custom)
+        self.install()
+        self.assertEqual(self.instructions.read_bytes().count(b"show_progress"), 1)
+        self.install("--uninstall")
+        self.assertEqual(config.read_bytes(), custom)

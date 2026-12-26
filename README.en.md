@@ -8,6 +8,7 @@
 
 - Codex can end its turn during builds, tests, or training runs, **saving the tokens spent on repeated progress checks**.
 - **Advance automatically and summarize once.** Each verified stage gets a ✅ in the same checklist. Codex continues to the next step and interrupts only when it needs your input.
+- **Follow one live checklist.** Codex Desktop clients with inline cards show elapsed time, pending verification, failed exit codes and steps that need your input.
 - Run multiple commands or subagents in parallel and **wake the conversation once** when they all finish.
 - When you need to sign in, save a file, or change a setting, Codex can detect the result and resume without a “done” reply.
 
@@ -17,15 +18,15 @@
 
 ```text
 Install codex-async from https://github.com/Solost475/codex-async
-Clone the repo and run install.py to set up the CLI, skill and user-level handoff preference.
-Run codex-async doctor to check the skill, handoff_guidance and wakeup service.
+Clone the repo and run install.py to set up the CLI, skill, local progress card and handoff preference.
+Run codex-async doctor to check the skill, progress_card, handoff_guidance and wakeup service.
 ```
 
-Requires Git, Python 3.10+, and a signed-in Codex CLI. Automatic wakeups require support for `codex app-server proxy` or `codex queue --resume`. You can also follow the [manual installation instructions](#manual-installation).
+Requires Git, Python 3.10+, and a signed-in Codex CLI. Silent wakeups require support for `codex app-server proxy` and `turn/start.toolOutput`. You can also follow the [manual installation instructions](#manual-installation).
 
 **Install once for all your projects.** The default setup appends a removable handoff preference to your `$CODEX_HOME/AGENTS.md`, or to the active `AGENTS.override.md` if present. New Codex conversations receive guidance to look for a completion signal before asking you to reply “done.” Detection depends on the task, permissions and client capabilities. [Codex user instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
 
-For just the CLI and skill, add `--no-guidance` to `install.py` or `codex-async install-skill`. Existing users can reinstall the latest version and start a new chat. Run `codex-async doctor` and look for `True` in both `skill_installed` and `handoff_guidance`.
+The installer registers the local `codex_async` card through `codex mcp add`. After upgrading, start a new conversation and check `progress_card` in `codex-async doctor`. Both `install.py` and `codex-async install-skill` accept `--no-card` to skip the card and `--no-guidance` to skip the user preference.
 
 ## Quick start
 
@@ -52,7 +53,9 @@ Codex normally supplies `CODEX_THREAD_ID` to its shell. From an external termina
 
 > Prepare the data, train, evaluate, and generate a report. Verify each output before continuing. Ask me only when you need a decision and send one summary at the end.
 
-Progress updates locally. Run `codex-async steps` to see the current checklist, or open the `report_path` from `codex-async steps --json`. Each update replaces the same Markdown file. By default the conversation gets a single final summary.
+Codex calls `show_progress` once when it creates a plan. Clients with [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) display one checklist in the original conversation. Background jobs update that card in place, with a local elapsed timer. Each verified step gets a ✅ and the next step starts automatically. Codex asks when it needs your input and summarizes once at the end.
+
+The card shows 🔄 running, 🔍 ready for review, ⏸️ action needed, ❌ failed and ⚠️ lost supervision. Failures include the exit code when available. If the supervisor has stopped and the child is still alive, check the original job before retrying. On disconnection the card marks its state as stale and offers a reconnect button.
 
 ```text
 2/4 steps
@@ -61,6 +64,8 @@ Progress updates locally. Run `codex-async steps` to see the current checklist, 
 - 🔄 Evaluate
 - ⏳ Generate report
 ```
+
+In a terminal, use `codex-async steps` for a snapshot or `codex-async steps --watch` for a live view. Press Ctrl+C to leave the view. Outside Codex, pass `--thread THREAD_ID`. In `steps --json`, `current_report_path` follows the latest plan for this conversation and `report_path` holds the Markdown checklist for a specific plan.
 
 Use `pipeline` for known commands. Run this Bash example at the repository root to execute two suites in order and wake the original thread once at the end.
 
@@ -223,7 +228,9 @@ The [supervisor](codex_async/supervisor.py) waits for process exit through the o
 
 The [native client](codex_async/app_server.py) sends a short receipt as tool output via `turn/start.toolOutput` through `codex app-server proxy`. An idle conversation resumes, and an active turn can receive the queued result. [Codex App Server reference](https://learn.chatgpt.com/docs/app-server)
 
-`CODEX_ASYNC_TRANSPORT` defaults to `auto`. If the native service is unavailable or explicitly rejects the request, delivery falls back to `codex queue --resume`. Set it to `native` or `queue` to choose a transport explicitly. The text queue may show a single `codex-async result NUMBER` line. Codex reads it in the original thread without needing a reply from you. Add `--details` to the lookup to include log excerpts and file paths.
+`CODEX_ASYNC_TRANSPORT` defaults to `auto`. If the local listener is offline, the worker tries to start a local App Server and reconnect. Set `native` to use an existing service only. Both modes send tool results exclusively. A confirmed delivery failure leaves the result on disk for `codex-async recover`. Only explicit `queue` mode sends `codex-async result NUMBER` as a chat message. The dispatcher filters late receipts for already verified steps before sending.
+
+The [progress card](codex_async/progress.html) reads steps, status, timing and exit codes from a local stdio service. While visible, it uses an app-only tool to wait for file events and checks process health when renewing the subscription. Display updates require no model calls. Previously sent chat text is static. Live updates start with the newly created card.
 
 ### Conversation plans
 
@@ -277,6 +284,7 @@ codex-async steps --history --json
 | --- | --- |
 | The shell can't find `codex-async` | Add `~/.local/bin` to `PATH` and run `codex-async doctor`. The Windows launcher is `%USERPROFILE%\.local\bin\codex-async.cmd`. |
 | The job ran but the chat stayed idle | Ask Codex to run `codex-async doctor` inside the target session. Check the thread ID, skill, and daemon on that host. For a standalone CLI setup, start the daemon with `codex app-server daemon start`. |
+| Progress card missing | Ask Codex in a new conversation to display the existing plan with `show_progress`. If the tool is missing, check `progress_card` and the client’s MCP Apps support. |
 | A session or supervisor stopped unexpectedly | Run `codex-async steps --history`, then `codex-async recover` in the original thread. Recovery retries pending or failed deliveries without rerunning the command. |
 | A receipt shows `queued_only` | The CLI queued the message and reported a resume warning. Reopen the target thread. |
 | A receipt shows `uncertain` | The sender lost the acknowledgement. Check the thread before taking further action. Recovery skips automatic replay for these events. |
@@ -295,7 +303,7 @@ python3 -m unittest discover -s tests -v
 
 If you used `install.py`, run the command for your platform from the repository root. Logs and history are preserved by default. Add `--purge` to remove local state as well.
 
-Uninstall removes the unmodified preference block added by this project and preserves your existing instructions. For uv or pip installations, run `codex-async uninstall-skill` before removing the package.
+Uninstall removes the unmodified card registration and preference block added by this project and preserves your existing instructions. For uv or pip installations, run `codex-async uninstall-skill` before removing the package.
 
 | Platform | Command |
 | --- | --- |

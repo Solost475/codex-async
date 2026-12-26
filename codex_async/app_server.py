@@ -10,20 +10,25 @@ import os
 import struct
 import subprocess
 import threading
+import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, BinaryIO
 
 from . import __version__
 from .paths import build_codex_argv, get_codex_home, is_windows
-from .proc import CREATE_NO_WINDOW
+from .proc import CREATE_NO_WINDOW, spawn_detached_process
 
 _MAX_MESSAGE = 8 * 1024 * 1024
 _WEBSOCKET_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 class Rejected(Exception):
-    """The server explicitly rejected an RPC, so the caller can use a fallback."""
+    """The server explicitly rejected an RPC."""
+
+
+class Offline(OSError):
+    """The proxy could not connect to the local control socket."""
 
 
 class Unconfirmed(Exception):
@@ -47,6 +52,8 @@ class AppServer:
         )
         self.writer.flush()
         status = self.reader.readline(1024).split()
+        if not status:
+            raise Offline("No response from the local App Server")
         if status[1:2] != [b"101"]:
             raise OSError("App Server WebSocket upgrade failed")
         headers = http.client.parse_headers(self.reader)
@@ -144,7 +151,7 @@ class AppServer:
 
 
 @contextmanager
-def connect(codex_bin: str, codex_home: str | None, timeout: float = 12.0) -> Iterator[AppServer]:
+def _proxy(codex_bin: str, codex_home: str | None, timeout: float) -> Iterator[AppServer]:
     """Let the native CLI locate its control socket, including on Windows."""
     env = dict(os.environ, CODEX_HOME=str(get_codex_home(codex_home)))
     with subprocess.Popen(
@@ -165,3 +172,41 @@ def connect(codex_bin: str, codex_home: str | None, timeout: float = 12.0) -> It
         finally:
             timer.cancel()
             proxy.kill()
+
+
+def _start_local(codex_bin: str, codex_home: str | None) -> None:
+    """Recreate the local-only listener after shutdown/reboot, without a startup service."""
+    home = get_codex_home(codex_home)
+    env = dict(os.environ, CODEX_HOME=str(home))
+    for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID"):
+        env.pop(key, None)
+    spawn_detached_process(
+        build_codex_argv(codex_bin, "app-server", "--listen", "unix://"),
+        cwd=str(home.parent),
+        env=env,
+        log_path=home / "codex-async" / "logs" / "app-server.log",
+    )
+
+
+@contextmanager
+def connect(
+    codex_bin: str, codex_home: str | None, timeout: float = 12.0, *, autostart: bool = False,
+) -> Iterator[AppServer]:
+    # Retry only the initial connection. Never replay a submitted turn on a lost acknowledgement.
+    with ExitStack() as stack:
+        try:
+            client = stack.enter_context(_proxy(codex_bin, codex_home, timeout))
+        except (Offline, BrokenPipeError):
+            if not autostart:
+                raise
+            _start_local(codex_bin, codex_home)
+            delays = (0.3, 0.8, 2.0)
+            for attempt, delay in enumerate(delays, 1):
+                time.sleep(delay)
+                try:
+                    client = stack.enter_context(_proxy(codex_bin, codex_home, timeout))
+                    break
+                except (Offline, BrokenPipeError):
+                    if attempt == len(delays):
+                        raise
+        yield client

@@ -12,6 +12,7 @@ from typing import Any, Iterator, Optional
 
 from . import progress
 from .handoff import NAMES as WAIT_NAMES
+from .proc import is_pid_alive
 
 TERMINAL_TASK_STATUSES = ("completed", "failed", "killed", "orphaned")
 
@@ -378,6 +379,21 @@ class TaskStore:
             ).fetchone()
             return self._row_to_dict(row)
 
+    def reconcile_task(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Require both processes to be gone before recording an unexpected stop."""
+        if task["status"] in TERMINAL_TASK_STATUSES:
+            return task
+        supervisor = task["supervisor_pid"]
+        if not supervisor and time.time() - task["created_at"] < 30:
+            return task
+        if is_pid_alive(supervisor) or is_pid_alive(task["child_pid"]):
+            return task
+        finished, _ = self.record_task_finish(
+            task["task_id"], exit_code=None, orphaned=True,
+            error_message="supervisor process exited unexpectedly",
+        )
+        return finished
+
     def list_tasks(
         self,
         *,
@@ -432,6 +448,7 @@ class TaskStore:
                 """,
                 (supervisor_pid, child_pid, child_pgid, control_path, now, task_id),
             )
+        progress.refresh_job(self, task_id)
 
     def set_supervisor_pid(self, task_id: str, supervisor_pid: int) -> None:
         with self.transaction() as conn:
@@ -679,8 +696,7 @@ class TaskStore:
                             conn.execute("UPDATE batches SET wakeup_status='queued' WHERE batch_id=?", (batch_id,))
                             ready_batch = b_after
 
-        if row["kind"] == "pipeline":
-            progress.refresh_report(self, plan["plan_id"])
+        progress.refresh_job(self, task_id)
         return updated_task, ready_batch
 
     @staticmethod
@@ -734,6 +750,33 @@ class TaskStore:
                             "batch_timeout" if batch else "task_timeout")
             return True
 
+    @staticmethod
+    def _already_reviewed(conn: sqlite3.Connection, event: sqlite3.Row) -> bool:
+        """Skip delayed exits after the owner verified this step, including on recovery."""
+        if event["event_type"] not in ("task_exit", "batch_done") or event["kind"] == "pipeline":
+            return False
+        job_id = event["batch_id"] or event["parent_batch"] or event["task_id"]
+        submitted = conn.execute(
+            "SELECT s.* FROM plan_members m JOIN plan_snapshots s USING(revision) WHERE m.job_id=?",
+            (job_id,),
+        ).fetchone()
+        if not submitted:
+            return False
+        active = {s["title"] for s in json.loads(submitted["steps_json"]) if s["status"] == "in_progress"}
+        for row in conn.execute(
+            "SELECT steps_json FROM plan_snapshots WHERE plan_id=? AND revision>? AND created_at>=?",
+            (submitted["plan_id"], submitted["revision"], event["created_at"]),
+        ):
+            steps = json.loads(row["steps_json"])
+            done = {s["title"] for s in steps if s["status"] == "done"}
+            if all(s["status"] == "done" for s in steps) or (
+                active and active <= done and not any(
+                    s["title"] in active and s["status"] != "done" for s in steps
+                )
+            ):
+                return True
+        return False
+
     def claim_pending_wakeups(self, thread_id: str, owner_token: str) -> list[dict[str, Any]]:
         """Claim a valid group or hand the thread lease back atomically."""
         with self.transaction() as conn:
@@ -745,7 +788,8 @@ class TaskStore:
             rows = conn.execute(
                 """
                 SELECT e.*, t.status AS task_status, b.status AS batch_status,
-                       t.consumed_by, t.is_daemon, t.cancel_requested AS task_cancelled,
+                       t.consumed_by, t.kind, t.batch_id AS parent_batch,
+                       t.is_daemon, t.cancel_requested AS task_cancelled,
                        b.cancel_requested AS batch_cancelled
                 FROM wakeup_events e
                 LEFT JOIN tasks t ON t.task_id=e.task_id
@@ -763,6 +807,18 @@ class TaskStore:
                     or (row["event_type"].endswith("_timeout") and state != "running")
                     or (row["event_type"] == "task_input" and state in TERMINAL_TASK_STATUSES)
                 )
+                if not stale and self._already_reviewed(conn, row):
+                    stale = True
+                    if row["task_id"]:
+                        conn.execute(
+                            "UPDATE tasks SET wakeup_status='suppressed_reviewed', consumed_by='review' "
+                            "WHERE task_id=?", (row["task_id"],),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE batches SET wakeup_status='suppressed_reviewed' WHERE batch_id=?",
+                            (row["batch_id"],),
+                        )
                 conn.execute(
                     "UPDATE wakeup_events SET status=? WHERE event_id=?",
                     ("dropped" if stale else "processing", row["event_id"]),
@@ -818,6 +874,8 @@ class TaskStore:
                 elif event["event_type"] == "batch_done":
                     conn.execute("UPDATE batches SET wakeup_status=? WHERE batch_id=?",
                                  (status, event["batch_id"]))
+        for job in {e["task_id"] or e["batch_id"] for e in events}:
+            progress.refresh_job(self, job)
 
     def recent_wakeup_events(self, limit: int = 10) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:

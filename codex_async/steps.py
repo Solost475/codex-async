@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+import time
+from pathlib import Path
 from typing import Any
 
-from . import progress
-from .handoff import NAMES as WAIT_NAMES
-from .paths import sanitize_ansi
+from . import local_events, progress
+from .paths import format_duration, sanitize_ansi
 from .store import TaskStore, generate_id
 
 
@@ -26,25 +26,6 @@ def normalize_steps(spec: Any) -> list[dict[str, str]]:
             raise ValueError("Use a non-empty title and pending, in_progress or done.")
         steps.append({"title": title, "status": item["status"]})
     return steps
-
-
-def _jobs(conn: sqlite3.Connection, plan_id: str) -> list[dict[str, Any]]:
-    # Keep command text, prompts and logs out of plan history. A batch binds once,
-    # before any child can finish, and all its children inherit the same revision.
-    rows = conn.execute(
-        """
-        SELECT s.revision, t.task_id, t.batch_id, t.kind, t.name, t.status,
-               t.exit_code, t.created_at, t.finished_at, t.consumed_by,
-               CASE WHEN b.wake_mode='all' THEN b.wakeup_status
-                    ELSE t.wakeup_status END AS wakeup_status
-        FROM plan_snapshots s JOIN plan_members m ON m.revision=s.revision
-        JOIN tasks t ON t.task_id=m.job_id OR t.batch_id=m.job_id
-        LEFT JOIN batches b ON b.batch_id=t.batch_id
-        WHERE s.plan_id=? ORDER BY t.created_at, t.rowid
-        """,
-        (plan_id,),
-    )
-    return [dict(row) for row in rows]
 
 
 def update_steps(
@@ -157,41 +138,9 @@ def read_plan(
             return None
         plan_id = current["plan_id"]
         newest = progress.current(conn, current["thread_id"])
-        jobs = _jobs(conn, plan_id)
-        steps = json.loads(current["steps_json"])
-        completed = sum(s["status"] == "done" for s in steps)
-        active = [t for t in jobs if t["status"] in ("starting", "running")]
-        if any(s["status"] == "waiting_for_user" for s in steps):
-            state = "waiting_for_user"
-        elif any(s["status"] in ("failed", "cancelled") for s in steps):
-            state = "blocked"
-        elif active and all(t["kind"] == "login" for t in active):
-            state = "waiting_for_login"
-        elif active and all(t["kind"] in WAIT_NAMES for t in active):
-            state = "waiting_for_user"
-        elif active:
-            state = (
-                "waiting_for_subagents"
-                if all(t["kind"] == "agent" for t in active)
-                else "waiting_for_tasks"
-            )
-        elif completed == len(steps):
-            state = "fully_idle"
-        elif any(t["finished_at"] and t["finished_at"] >= current["created_at"] for t in jobs):
-            state = "ready_for_review"
-        else:
-            state = "in_progress"
-        result = {
-            "plan_id": plan_id,
-            "report_path": str(progress.report_path(store.db_path, plan_id)),
-            "revision": current["revision"],
-            "state": state,
-            "completed": completed,
-            "total": len(steps),
-            "steps": steps,
-            "active_tasks": [t["task_id"] for t in active],
-            "superseded": newest["plan_id"] != plan_id,
-        }
+        jobs = progress.jobs(conn, plan_id)
+        result = progress.overview(store.db_path, current, jobs)
+        result["superseded"] = newest["plan_id"] != plan_id
         if job_id and not progress.managed(conn, plan_id):
             result["submitted_revision"] = link["revision"]
         if history:
@@ -223,6 +172,38 @@ def read_plan(
             for event in result["events"]:
                 event["receipt"] = json.loads(event.pop("payload_json"))
         return result
+
+
+def inspect_plan(store: TaskStore, **selection: Any) -> dict[str, Any] | None:
+    """Check process liveness without consuming a result. Backfill pre-upgrade reports."""
+    plan = read_plan(store, **selection)
+    if not plan:
+        return None
+    if plan["active_tasks"]:
+        for task_id in plan["active_tasks"]:
+            store.reconcile_task(store.get_task(task_id))
+        plan = read_plan(store, **selection)
+    if not Path(plan["report_path"]).exists() or (
+        not plan["superseded"] and not Path(plan["current_report_path"]).exists()
+    ):
+        progress.refresh_report(store, plan["plan_id"])
+    return plan
+
+
+def wait_for_change(store: TaskStore, plan: dict, timeout: float | None = None) -> dict:
+    """Subscribe before re-reading to cover updates between frames, including rapid exits."""
+    path = Path(plan["report_path"])
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    with local_events.file_changes(path) as changed:
+        while True:
+            current = inspect_plan(store, plan_id=plan["plan_id"])
+            if current != plan:
+                return current
+            # A crashed supervisor cannot publish its own exit. Check its PID on lease expiry.
+            remaining = deadline - time.monotonic() if deadline is not None else 30
+            if remaining <= 0:
+                return current
+            changed(min(remaining, 30))
 
 
 def batch_steps(tasks: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -263,9 +244,12 @@ def checklist(steps: list[dict[str, str]], *, limit: int | None = None) -> str:
 
 
 def render_plan(plan: dict[str, Any], *, limit: int | None = None) -> str:
+    elapsed = ""
+    if plan["started_at"]:
+        elapsed = " | " + format_duration(time.time() - plan["started_at"])
     lines = [
-        f"{plan['plan_id']} r{plan['revision']} | {plan['state']}",
-        *progress.stage_lines(plan["steps"], limit=limit),
+        f"{plan['plan_id']} r{plan['revision']} | {plan['state']}{elapsed}",
+        *progress.report_lines(plan, limit=limit),
     ]
     if plan["superseded"]:
         lines.append(

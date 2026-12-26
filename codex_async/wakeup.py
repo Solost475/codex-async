@@ -290,6 +290,7 @@ def format_result(store: TaskStore, events: list[dict[str, Any]], *, details: bo
         lines = [f"{e['event_type']} {_result_status(store, e)}" for e in events]
         summary, _ = truncate_text("\n".join(lines), max_chars=1300, keep="head_tail")
     plans = {}
+    reviewed = True
     for event in events:
         job_id = event.get("batch_id") or event.get("task_id")
         if event.get("task_id"):
@@ -297,8 +298,12 @@ def format_result(store: TaskStore, events: list[dict[str, Any]], *, details: bo
             if task and task["batch_id"]:
                 job_id = task["batch_id"]
         plan = read_plan(store, job_id=job_id)
+        if not plan or "submitted_revision" not in plan or plan["state"] != "fully_idle":
+            reviewed = False
         if plan:
             plans[plan["plan_id"]] = render_plan(plan, limit=5)
+    if reviewed and not details:
+        return "This plan was already verified. Ignore this late receipt and end quietly."
     context = "\n".join(plans.values())
     context, _ = truncate_text(context, max_chars=1000, keep="head")
     continuation = (
@@ -401,25 +406,24 @@ def _deliver(
     codex_bin: Optional[str], codex_home: Optional[str], thread_id: str,
     message: str, audit_log: Path,
 ) -> tuple[str, int, dict[str, Any], Optional[str]]:
-    """Prefer a real tool result. Only fall back when submission definitely failed."""
+    """Text queue delivery is opt-in: it creates a user message even on a failed resume."""
     resolved = resolve_codex_bin(explicit=codex_bin, codex_home=codex_home)
     mode = os.environ.get("CODEX_ASYNC_TRANSPORT", "auto")
     if mode not in ("auto", "native", "queue"):
         return "failed", 0, {}, "Invalid CODEX_ASYNC_TRANSPORT"
     if not resolved:
         return "failed", 0, {}, "Codex CLI unavailable"
-    if mode != "queue" and (mode == "native" or get_daemon_socket_path(codex_home).exists()):
+    if mode != "queue":
         try:
-            with app_server.connect(resolved, codex_home) as client:
+            with app_server.connect(resolved, codex_home, autostart=mode == "auto") as client:
                 turn_id = client.deliver(thread_id, message)
             return "sent", 1, {"transport": "native", "turn_id": turn_id}, None
         except app_server.Unconfirmed as exc:
             return "uncertain", 1, {"transport": "native"}, str(exc)
         except (OSError, ValueError, KeyError, http.client.HTTPException, app_server.Rejected) as exc:
             reason = f"App Server unavailable: {exc}"
-            if mode == "native":
-                return "failed", 1, {"transport": "native"}, reason
             _append_wakeup_log(audit_log, reason)
+            return "failed", 1, {"transport": "native"}, reason
     try:
         ok, attempts, detail = deliver_codex_queue(
             codex_bin=resolved, codex_home=codex_home, thread_id=thread_id,
